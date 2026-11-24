@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Scholarship Finder AI — For Pakistani Students</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#search-section">
+        <span class="brand-mark" aria-hidden="true">SF</span>
+        <span class="brand-text">
+          <span class="brand-title">Scholarship Finder AI</span>
+          <span class="brand-subtitle">For Pakistani Students</span>
+        </span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a class="nav-link" href="#search-section">Find Scholarships</a>
+        <a class="nav-link" href="#pakistan-section">Pakistan Programs</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="search-section" class="hero">
+      <div class="hero-badge">AI Web Search • Tailored for Pakistani Applicants</div>
+      <h1>Find Your Next Fully Funded or Partial Scholarship</h1>
+      <p class="hero-lead">
+        Enter your degree level, field of study, and destination country. Our AI agent searches live
+        scholarship listings, checks eligibility against your profile, and sorts matches by nearest deadline.
+      </p>
+
+      <form id="scholarship-form" class="search-panel" novalidate>
+        <div class="form-grid">
+          <div class="field-group">
+            <label class="field-label" for="degree-level">Degree Level</label>
+            <select id="degree-level" name="degree_level" class="input-control" required>
+              <option value="BS">BS (Undergraduate)</option>
+              <option value="MS" selected>MS / MPhil (Master's)</option>
+              <option value="PhD">PhD (Doctoral)</option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="field-of-study">Field of Study</label>
+            <input
+              id="field-of-study"
+              name="field_of_study"
+              type="text"
+              class="input-control"
+              placeholder="e.g., Computer Science, Public Health"
+              required
+            />
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="target-country">Target Country</label>
+            <input
+              id="target-country"
+              name="target_country"
+              type="text"
+              class="input-control"
+              placeholder="e.g., Germany, United Kingdom, USA"
+              required
+            />
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="university">
+              University <span class="optional-tag">(Optional)</span>
+            </label>
+            <input
+              id="university"
+              name="university"
+              type="text"
+              class="input-control"
+              placeholder="e.g., TU Munich, University of Oxford"
+            />
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="cgpa">
+              CGPA <span class="optional-tag">(Optional, out of 4.0)</span>
+            </label>
+            <input
+              id="cgpa"
+              name="cgpa"
+              type="number"
+              step="0.01"
+              min="0"
+              max="4"
+              class="input-control mono"
+              placeholder="e.g., 3.50"
+            />
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="ielts-score">
+              IELTS Score <span class="optional-tag">(Optional, 0–9)</span>
+            </label>
+            <input
+              id="ielts-score"
+              name="ielts_score"
+              type="number"
+              step="0.5"
+              min="0"
+              max="9"
+              class="input-control mono"
+              placeholder="e.g., 7.0"
+            />
+          </div>
+        </div>
+
+        <div class="quick-chips" aria-label="Popular target countries">
+          <span class="chips-label">Quick country fill:</span>
+          <button type="button" class="chip-btn" data-country="Germany">Germany</button>
+          <button type="button" class="chip-btn" data-country="United Kingdom">United Kingdom</button>
+          <button type="button" class="chip-btn" data-country="United States">United States</button>
+          <button type="button" class="chip-btn" data-country="Australia">Australia</button>
+          <button type="button" class="chip-btn" data-country="China">China</button>
+          <button type="button" class="chip-btn" data-country="Turkey">Turkey</button>
+        </div>
+
+        <div class="form-actions">
+          <button id="submit-btn" type="submit" class="btn btn-primary">
+            Find Matching Scholarships
+          </button>
+          <button id="reset-btn" type="button" class="btn btn-secondary">
+            Reset Form
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <section id="results-section" class="section hidden" aria-live="polite">
+      <div class="section-header">
+        <div>
+          <h2>Matching Scholarships</h2>
+          <p id="results-subtitle" class="section-subtitle">Sorted by nearest application deadline.</p>
+        </div>
+        <div class="results-controls">
+          <div class="filter-control">
+            <label class="field-label" for="deadline-filter">Deadline within:</label>
+            <select id="deadline-filter" class="input-control filter-select">
+              <option value="all" selected>All</option>
+              <option value="7">7 days</option>
+              <option value="30">30 days</option>
+              <option value="90">90 days</option>
+            </select>
+          </div>
+          <div id="results-meta" class="meta-pill-row"></div>
+        </div>
+      </div>
+
+      <div id="broaden-banner" class="status-banner info hidden"></div>
+      <div id="official-portal-banner" class="status-banner official hidden"></div>
+      <div id="search-status" class="status-banner hidden"></div>
+      <div id="results-grid" class="cards-grid"></div>
+    </section>
+
+    <section id="pakistan-section" class="section">
+      <div class="section-header">
+        <div>
+          <h2>Top Scholarships for Pakistani Students</h2>
+          <p class="section-subtitle">
+            Flagship programs including HEC, Fulbright, Chevening, DAAD, Commonwealth, and Erasmus Mundus — sorted by upcoming deadlines.
+          </p>
+        </div>
+        <div class="meta-pill-row">
+          <span class="badge badge-success">Pakistani Nationals Eligible</span>
+        </div>
+      </div>
+
+      <div id="pakistan-status" class="status-banner hidden"></div>
+      <div id="pakistan-grid" class="cards-grid"></div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      Scholarship Finder AI for Pakistani Students • Always confirm final eligibility, documents, and deadlines on official scholarship portals.
+    </div>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
