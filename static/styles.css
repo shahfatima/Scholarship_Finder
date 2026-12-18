@@ -949,6 +949,12 @@ h1, h2, h3 {
   color: var(--color-info-text);
 }
 
+.badge-closed {
+  background-color: var(--color-surface-subtle);
+  color: var(--color-text-secondary);
+  border: 1px solid var(--color-border-strong);
+}
+
 .badge-closing-soon {
   animation: closingPulse 2.2s ease-in-out infinite;
 }
@@ -992,6 +998,10 @@ h1, h2, h3 {
 .deadline-box.is-urgent {
   background-color: var(--color-danger-bg);
   border-left: 3px solid var(--color-danger-text);
+}
+
+.deadline-box.is-closed {
+  border-left: 3px solid var(--color-border-strong);
 }
 
 .deadline-header-row {

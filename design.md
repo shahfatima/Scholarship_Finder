@@ -134,10 +134,11 @@ All buttons share:
 - **Urgency Badges (`.badge`):**
   - `Last X days` (`0–7` days remaining): `#FEE2E2` background, `#B91C1C` text.
   - `Closing Soon` (`8–30` days remaining): `#FEF3C7` background, `#B45309` text.
+  - `Applications currently closed` (`.badge-closed`): `#F3F4F6` background, `#374151` text, `1px solid #D1D5DB` border; card button label updates to `"Official Page"`.
   - Cards with unconfirmed deadlines (`Check official website for current cycle`) omit countdowns and urgency badges.
 - **Deadline Box & Verification Warning:**
   - `.deadline-box`: `#F3F4F6` background, `10px` radius, `10px 12px` padding, `JetBrains Mono` for deadline and `Last verified: YYYY-MM-DD`.
-  - `.outdated-warning`: `#FEF3C7` background, `#B45309` text, `10px` radius, `8px 10px` padding when `last_verified` is older than 30 days.
+  - `.outdated-warning`: `#FEF3C7` background, `#B45309` text, `10px` radius, `8px 10px` padding when `last_verified` is older than 30 days (`"Details may be outdated, please re-verify"`) or when page text cites older cycle years (e.g., 2020–2024) without current-cycle dates (`"Page may be outdated, verify on the official site"`).
 - **Status Banners (`.status-banner`, `10px` radius, `14px 16px` padding):**
   - `.status-banner.info`: `#DBEAFE` background, `#1D4ED8` text, `1px solid #93C5FD` border (search broadening explanations).
   - `.status-banner.warning`: `#FEF3C7` background, `#B45309` text, `1px solid #FCD34D` border (Serper quota/HTTP 429 fallback notices).

@@ -327,12 +327,18 @@ function renderScholarshipCard(item) {
     card.appendChild(providerLine);
   }
 
+  const isClosed = item.applications_closed === true;
   const hasConfirmedDeadline =
-    Boolean(item.deadline_iso) && typeof item.days_remaining === "number" && item.days_remaining >= 0;
+    !isClosed &&
+    Boolean(item.deadline_iso) &&
+    typeof item.days_remaining === "number" &&
+    item.days_remaining >= 0;
 
   const deadlineBox = document.createElement("div");
   deadlineBox.className = "deadline-box";
-  if (hasConfirmedDeadline) {
+  if (isClosed) {
+    deadlineBox.classList.add("is-closed");
+  } else if (hasConfirmedDeadline) {
     if (item.days_remaining <= 7) {
       deadlineBox.classList.add("is-urgent");
     } else if (item.days_remaining <= 30) {
@@ -351,7 +357,9 @@ function renderScholarshipCard(item) {
   deadlineLabel.appendChild(dlLabelText);
   deadlineHeader.appendChild(deadlineLabel);
 
-  if (hasConfirmedDeadline) {
+  if (isClosed) {
+    deadlineHeader.appendChild(createBadge("Applications currently closed", "badge-closed"));
+  } else if (hasConfirmedDeadline) {
     if (item.days_remaining <= 7) {
       const unit = item.days_remaining === 1 ? "day" : "days";
       deadlineHeader.appendChild(
@@ -367,7 +375,9 @@ function renderScholarshipCard(item) {
 
   const deadlineVal = document.createElement("span");
   deadlineVal.className = "deadline-value";
-  deadlineVal.textContent = item.deadline || "Check official website for current cycle";
+  deadlineVal.textContent = isClosed
+    ? "Applications currently closed"
+    : item.deadline || "Check official website for current cycle";
   deadlineBox.appendChild(deadlineVal);
 
   if (item.last_verified) {
@@ -377,6 +387,16 @@ function renderScholarshipCard(item) {
     deadlineBox.appendChild(verifiedLine);
   }
   card.appendChild(deadlineBox);
+
+  if (item.page_outdated) {
+    const staleWarn = document.createElement("div");
+    staleWarn.className = "outdated-warning";
+    staleWarn.appendChild(createLucideIcon("alertTriangle", "icon-xs"));
+    const staleText = document.createElement("span");
+    staleText.textContent = item.stale_page_note || "Page may be outdated, verify on the official site";
+    staleWarn.appendChild(staleText);
+    card.appendChild(staleWarn);
+  }
 
   if (item.is_outdated) {
     const warning = document.createElement("div");
@@ -461,7 +481,13 @@ function renderScholarshipCard(item) {
   link.target = "_blank";
   link.rel = "noopener noreferrer";
   const linkLabel = document.createElement("span");
-  linkLabel.textContent = item.is_listing_page === true ? "Official Programme List" : "Apply on Official Site";
+  if (isClosed) {
+    linkLabel.textContent = "Official Page";
+  } else if (item.is_listing_page === true) {
+    linkLabel.textContent = "Official Programme List";
+  } else {
+    linkLabel.textContent = "Apply on Official Site";
+  }
   link.appendChild(linkLabel);
   link.appendChild(createLucideIcon("arrowUpRight", "icon-sm"));
   footer.appendChild(link);

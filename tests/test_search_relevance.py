@@ -14,6 +14,7 @@ from app import app
 from llm_client import LLMResult
 from scholarship_schema import (
     MISSING_INFO_TEXT,
+    UNCONFIRMED_DEADLINE_TEXT,
     filter_active_scholarships,
     is_general_listing_url,
     normalize_scholarship,
@@ -539,6 +540,118 @@ class TestSearchRelevanceAndHonesty(unittest.TestCase):
                 },
             )
         )
+
+    def test_closed_applications_badge_official_page_button_and_stale_years(self) -> None:
+        from datetime import date
+        from scholarship_schema import APPLICATIONS_CLOSED_TEXT, STALE_PAGE_NOTE
+
+        closed_card = normalize_scholarship(
+            {
+                "name": "Chevening Scholarship",
+                "provider": "FCDO",
+                "country": "United Kingdom",
+                "funding_type": "Fully Funded",
+                "eligibility": "Pakistani graduates.",
+                "required_documents": ["Passport", "Degree certificates"],
+                "deadline": UNCONFIRMED_DEADLINE_TEXT,
+                "deadline_iso": None,
+                "official_url": "https://www.chevening.org/scholarship/pakistan/",
+            },
+            page_text="Chevening Scholarships are now closed for 2027/28 applications.",
+            today=date(2026, 12, 18),
+        )
+        self.assertTrue(closed_card["applications_closed"])
+        self.assertEqual(closed_card["deadline"], APPLICATIONS_CLOSED_TEXT)
+        self.assertFalse(closed_card["is_expired"])
+        self.assertEqual(len(filter_active_scholarships([closed_card])), 1)
+
+        stale_card = normalize_scholarship(
+            {
+                "name": "Old Grant Programme",
+                "provider": "State Dept",
+                "country": "United States",
+                "funding_type": "Fully Funded",
+                "eligibility": "Undergraduate students.",
+                "required_documents": [MISSING_INFO_TEXT],
+                "deadline": UNCONFIRMED_DEADLINE_TEXT,
+                "deadline_iso": None,
+                "official_url": "https://www.usefp.org/scholarships/global-ugrad.cfm",
+            },
+            page_text="Applications for the 2022 and 2023 exchange cycle were open through March 2023.",
+            today=date(2026, 12, 18),
+        )
+        self.assertTrue(stale_card["page_outdated"])
+        self.assertEqual(stale_card["stale_page_note"], STALE_PAGE_NOTE)
+
+        fresh_card = normalize_scholarship(
+            {
+                "name": "Active 2026/27 Grant",
+                "provider": "DAAD",
+                "country": "Germany",
+                "funding_type": "Fully Funded",
+                "eligibility": "Graduates.",
+                "required_documents": [MISSING_INFO_TEXT],
+                "deadline": UNCONFIRMED_DEADLINE_TEXT,
+                "deadline_iso": None,
+                "official_url": "https://www.daad.de/en/",
+            },
+            page_text="Funding available since 2021. Current intake is 2026/2027.",
+            today=date(2026, 12, 18),
+        )
+        self.assertFalse(fresh_card["page_outdated"])
+
+        app_js = (BASE_DIR / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("Applications currently closed", app_js)
+        self.assertIn('"Official Page"', app_js)
+        self.assertIn("Page may be outdated, verify on the official site", app_js)
+
+    def test_direct_fetch_retries_with_browser_user_agent_and_logs_error(self) -> None:
+        from search_agent import _fetch_page_direct
+
+        captured_headers: list[dict[str, str]] = []
+        captured_timeouts: list[float] = []
+
+        class FakeResp:
+            status = 200
+
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def read(self, _limit: int = -1) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        good_html = (
+            b"<html><head><title>HEC Scholarships</title></head>"
+            b"<body><h1>HEC Scholarships</h1><p>" + (b"Higher Education Commission Pakistan scholarship programme. " * 6) + b"</p></body></html>"
+        )
+        attempts = {"count": 0}
+
+        def fake_urlopen(req, timeout=0):
+            attempts["count"] += 1
+            captured_headers.append(dict(req.header_items()))
+            captured_timeouts.append(timeout)
+            if attempts["count"] == 1:
+                raise TimeoutError("timed out")
+            return FakeResp(good_html)
+
+        with (
+            patch("search_agent.urllib.request.urlopen", side_effect=fake_urlopen),
+            patch("search_agent.time.sleep"),
+            self.assertLogs("search_agent", level="WARNING") as log_ctx,
+        ):
+            parsed = _fetch_page_direct("https://www.hec.gov.pk/english/scholarshipsgrants/Pages/default.aspx")
+
+        self.assertIsNotNone(parsed)
+        self.assertEqual(attempts["count"], 2)
+        self.assertTrue(all(15 <= t <= 20 for t in captured_timeouts))
+        self.assertTrue(any("Chrome/" in h.get("User-agent", "") for h in captured_headers))
+        self.assertTrue(any("hec.gov.pk" in msg and "timed out" in msg for msg in log_ctx.output))
 
 
 if __name__ == "__main__":

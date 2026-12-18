@@ -254,12 +254,90 @@ class TestPakistanPrograms(unittest.TestCase):
             self.assertEqual(p["last_verified"], ref.isoformat())
             self.assertEqual(p["verification_note"], VERIFICATION_NOTE)
 
-    def test_pakistan_scholarships_raises_when_official_pages_fail(self) -> None:
+    def test_pakistan_scholarships_returns_all_six_when_official_pages_fail(self) -> None:
+        ref = date(2026, 12, 18)
         with tempfile.TemporaryDirectory() as tmpdir:
             cache_file = Path(tmpdir) / "pk_cache.json"
             with patch("pakistan_scholarships.fetch_pages_batch", return_value=[]):
-                with self.assertRaises(RuntimeError):
-                    get_pakistan_scholarships(cache_path=cache_file, use_cache=False)
+                programs = get_pakistan_scholarships(today=ref, cache_path=cache_file, use_cache=False)
+
+        self.assertEqual(len(programs), 6)
+        names = {p["name"] for p in programs}
+        self.assertEqual(
+            names,
+            {
+                "HEC Scholarships",
+                "Fulbright Scholarship (USEFP)",
+                "Chevening Scholarship",
+                "DAAD Scholarships",
+                "Commonwealth Scholarships",
+                "Erasmus Mundus Joint Masters",
+            },
+        )
+        for p in programs:
+            self.assertTrue(p["official_url"].startswith("https://"))
+            self.assertEqual(p["deadline"], UNCONFIRMED_DEADLINE_TEXT)
+            self.assertEqual(p["eligibility"], MISSING_INFO_TEXT)
+            self.assertEqual(p["required_documents"], [MISSING_INFO_TEXT])
+            self.assertIsNone(p["last_verified"])
+
+    def test_pakistan_scholarships_falls_back_for_single_failed_portal_like_hec(self) -> None:
+        ref = date(2026, 12, 18)
+        # Simulate HEC failing to fetch while the other 5 portals succeed.
+        partial_pages = [
+            {
+                "url": url,
+                "title": f"Portal {idx}",
+                "h1": f"Portal {idx}",
+                "text": "Open to Pakistani applicants.",
+                "last_verified": ref.isoformat(),
+            }
+            for idx, url in enumerate(PAKISTAN_PORTAL_URLS[1:], start=2)
+        ]
+        extracted = [
+            normalize_scholarship(
+                {
+                    "name": name,
+                    "provider": "Official",
+                    "country": "UK",
+                    "funding_type": "Fully Funded",
+                    "eligibility": "Pakistani applicants.",
+                    "required_documents": [MISSING_INFO_TEXT],
+                    "deadline": UNCONFIRMED_DEADLINE_TEXT,
+                    "deadline_iso": None,
+                    "last_verified": ref.isoformat(),
+                    "official_url": url,
+                },
+                today=ref,
+            )
+            for name, url in zip(
+                (
+                    "Fulbright Scholarship (USEFP)",
+                    "Chevening Scholarship",
+                    "DAAD Scholarships",
+                    "Commonwealth Scholarships",
+                    "Erasmus Mundus Joint Masters",
+                ),
+                PAKISTAN_PORTAL_URLS[1:],
+            )
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_file = Path(tmpdir) / "pk_cache.json"
+            with (
+                patch("pakistan_scholarships.fetch_pages_batch", return_value=partial_pages),
+                patch("pakistan_scholarships._extract_cards_from_pages", side_effect=[extracted[:3], extracted[3:]]),
+            ):
+                programs = get_pakistan_scholarships(today=ref, cache_path=cache_file, use_cache=False)
+
+        self.assertEqual(len(programs), 6)
+        hec = next(p for p in programs if p["name"] == "HEC Scholarships")
+        self.assertEqual(hec["official_url"], PAKISTAN_PORTAL_URLS[0])
+        self.assertEqual(hec["deadline"], UNCONFIRMED_DEADLINE_TEXT)
+        self.assertEqual(hec["eligibility"], MISSING_INFO_TEXT)
+        self.assertIsNone(hec["last_verified"])
+        for other in programs:
+            if other["name"] != "HEC Scholarships":
+                self.assertEqual(other["last_verified"], ref.isoformat())
 
 
 class TestBroadeningAndOfficialLinks(unittest.TestCase):

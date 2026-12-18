@@ -10,6 +10,8 @@ from typing import Any
 
 VERIFICATION_NOTE = "Please verify all details and deadlines on the official website."
 UNCONFIRMED_DEADLINE_TEXT = "Check official website for current cycle"
+APPLICATIONS_CLOSED_TEXT = "Applications currently closed"
+STALE_PAGE_NOTE = "Page may be outdated, verify on the official site"
 MISSING_INFO_TEXT = "See the official page for details"
 URGENT_DAYS = 7
 CLOSING_SOON_DAYS = 30
@@ -143,6 +145,49 @@ def is_verification_outdated(last_verified: str | None, *, today: date | None = 
         return False
     ref_today = today or date.today()
     return (ref_today - parsed).days > OUTDATED_VERIFICATION_DAYS
+
+
+_CLOSED_TEXT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bapplications?\s+(?:for\b[^.]{0,60}?)?\bare\s+(?:now\s+|currently\s+)?closed\b", re.I),
+    re.compile(r"\bapplications?\s+(?:are\s+)?(?:now\s+|currently\s+)?closed\b", re.I),
+    re.compile(r"\bapplications?\s+have\s+(?:now\s+)?closed\b", re.I),
+    re.compile(r"\bclosed\s+for\s+applications?\b", re.I),
+    re.compile(r"\bcurrent\s+status\s*[:\-]?\s*closed\b", re.I),
+    re.compile(r"\bno\s+longer\s+accepting(?:\s+applications?)?\b", re.I),
+    re.compile(
+        r"\b(?:scholarships?|programmes?|programs?|call|portal|round|cycle|application window)\b[^.]{0,50}?\b(?:is|are)\s+(?:now\s+|currently\s+)?closed\b",
+        re.I,
+    ),
+    re.compile(r"\bcurrently\s+closed\b", re.I),
+)
+
+
+def detect_applications_closed(page_text: str = "", deadline_text: str = "") -> bool:
+    """Return True if fetched page or deadline text states applications are currently closed."""
+    dl_lower = (deadline_text or "").strip().lower()
+    if dl_lower in {"closed", "applications closed", "applications currently closed"}:
+        return True
+    combined = f"{page_text or ''} {deadline_text or ''}".strip()
+    if not combined:
+        return False
+    return any(pattern.search(combined) for pattern in _CLOSED_TEXT_PATTERNS)
+
+
+def detect_stale_page_years(page_text: str = "", *, today: date | None = None) -> bool:
+    """Return True if page references old cycle years (e.g. 2020-2024) with no current/upcoming year."""
+    if not page_text:
+        return False
+    ref_year = (today or date.today()).year
+    # Ignore copyright notices so footer copyrights do not mask outdated content.
+    cleaned = re.sub(r"(?:©|copyright)\s*20\d{2}", " ", page_text, flags=re.I)
+    years = [int(y) for y in re.findall(r"\b(20\d{2})\b", cleaned)]
+    if not years:
+        return False
+    has_current_or_upcoming = any(y >= ref_year for y in years)
+    if has_current_or_upcoming:
+        return False
+    has_old_cycle_year = any(2020 <= y <= (ref_year - 2) for y in years)
+    return has_old_cycle_year
 
 
 def _normalize_funding_type(value: Any) -> str:
@@ -317,6 +362,7 @@ def _normalize_documents(value: Any) -> list[str]:
 def normalize_scholarship(
     raw: dict[str, Any],
     *,
+    page_text: str = "",
     today: date | None = None,
 ) -> dict[str, Any]:
     """Normalize a scholarship dictionary into the standard card schema."""
@@ -345,6 +391,14 @@ def normalize_scholarship(
     if not deadline_iso and approx_month_label is None:
         deadline_iso = infer_deadline_iso(deadline_display, today=ref_today)
 
+    applications_closed = bool(raw.get("applications_closed")) or detect_applications_closed(
+        page_text,
+        deadline_display,
+    )
+    if applications_closed:
+        deadline_iso = None
+        deadline_display = APPLICATIONS_CLOSED_TEXT
+
     days_remaining, urgency_status, is_urgent, is_closing_soon, is_expired = (
         compute_deadline_meta(deadline_iso, today=ref_today)
     )
@@ -357,12 +411,14 @@ def normalize_scholarship(
         urgency_status = None
         is_urgent = False
         is_closing_soon = False
+        is_expired = False
 
     raw_verified = raw.get("last_verified")
     last_verified: str | None = None
     if isinstance(raw_verified, str) and raw_verified.strip():
         last_verified = raw_verified.strip()
     is_outdated = is_verification_outdated(last_verified, today=ref_today) if last_verified else False
+    page_outdated = bool(raw.get("page_outdated")) or detect_stale_page_years(page_text, today=ref_today)
 
     raw_elig = str(raw.get("eligibility") or "").strip()
     if not raw_elig or raw_elig.lower() in {"null", "none", "n/a", "na", "unknown", "not specified"}:
@@ -399,8 +455,11 @@ def normalize_scholarship(
         "is_urgent": is_urgent,
         "is_closing_soon": is_closing_soon,
         "is_expired": is_expired,
+        "applications_closed": applications_closed,
         "last_verified": last_verified,
         "is_outdated": is_outdated,
+        "page_outdated": page_outdated,
+        "stale_page_note": STALE_PAGE_NOTE if page_outdated else "",
         "official_url": official_url,
         "source_url": source_url,
         "source_snippet": source_snippet,

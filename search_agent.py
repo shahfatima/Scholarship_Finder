@@ -724,28 +724,71 @@ def _parse_html_page(raw_html: str) -> tuple[str, str, str]:
     return title, h1, body_text[:14000]
 
 
-def _fetch_page_direct(url: str, *, timeout: int = 8) -> tuple[str, str, str] | None:
-    """Fetch HTML directly with urllib and return (title, h1, text) or None."""
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Accept": "text/html,application/xhtml+xml",
-        },
-        method="GET",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if getattr(resp, "status", 200) >= 400:
-                return None
-            raw_html = resp.read(300_000).decode("utf-8", errors="ignore")
-    except Exception:
-        return None
+def _fetch_page_direct(
+    url: str,
+    *,
+    timeout: int = 18,
+    retries: int = 2,
+) -> tuple[str, str, str] | None:
+    """Fetch HTML directly with a browser User-Agent, 18s timeout, and up to 2 retries."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cache-Control": "no-cache",
+    }
 
-    title, h1, text = _parse_html_page(raw_html)
-    if len(text) < 150:
-        return None
-    return title, h1, text
+    total_attempts = max(1, retries + 1)
+    for attempt in range(1, total_attempts + 1):
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                if status >= 400:
+                    logger.warning(
+                        "Direct fetch HTTP %s for %s (attempt %d/%d)",
+                        status,
+                        url,
+                        attempt,
+                        total_attempts,
+                    )
+                    if attempt < total_attempts:
+                        time.sleep(0.6)
+                        continue
+                    return None
+                raw_html = resp.read(350_000).decode("utf-8", errors="ignore")
+        except Exception as exc:
+            logger.warning(
+                "Direct fetch failed for %s (attempt %d/%d): %s",
+                url,
+                attempt,
+                total_attempts,
+                exc,
+            )
+            if attempt < total_attempts:
+                time.sleep(0.6)
+                continue
+            return None
+
+        title, h1, text = _parse_html_page(raw_html)
+        if len(text) < 150:
+            logger.warning(
+                "Direct fetch returned insufficient content (%d chars) for %s (attempt %d/%d)",
+                len(text),
+                url,
+                attempt,
+                total_attempts,
+            )
+            if attempt < total_attempts:
+                time.sleep(0.6)
+                continue
+            return None
+        return title, h1, text
+
+    return None
 
 
 def _fetch_page_serper_scrape(url: str, *, timeout: int = 15) -> tuple[str, str, str] | None:
@@ -830,8 +873,12 @@ def fetch_page_content(
                     "Switched automatically to backup web search/fetching; results may be limited."
                 )
             parsed = None
+        except Exception as exc:
+            logger.warning("Serper scrape failed for %s: %s", url, exc)
+            parsed = None
 
     if parsed is None:
+        logger.warning("Official page unavailable after direct and scrape fallbacks: %s", url)
         return None
 
     title, h1, text = parsed
@@ -2166,7 +2213,7 @@ def _run_single_search(
         item_copy["eligibility_match"] = check_eligibility_match(params, item_copy, page)
         item_copy["is_listing_page"] = is_general_listing_url(page["url"], item_copy["name"])
 
-        card = normalize_scholarship(item_copy)
+        card = normalize_scholarship(item_copy, page_text=page["text"])
         if is_official_scholarship_url(card["official_url"]):
             verified_cards.append(card)
             accepted_keys.add(dk)

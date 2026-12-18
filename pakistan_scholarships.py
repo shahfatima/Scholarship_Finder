@@ -1,4 +1,4 @@
-"""Live official-page fetcher for Pakistan flagship scholarships (no hardcoded sample data)."""
+"""Live official-page fetcher with curated fallback for the 6 Pakistan flagship programmes."""
 
 from __future__ import annotations
 
@@ -27,16 +27,83 @@ from search_agent import (
 
 logger = logging.getLogger(__name__)
 
-PAKISTAN_PORTAL_URLS: tuple[str, ...] = (
-    "https://www.hec.gov.pk/english/scholarshipsgrants/Pages/default.aspx",
-    "https://www.usefp.org/scholarships/fulbright-degree.cfm",
-    "https://www.chevening.org/scholarship/pakistan/",
-    "https://www.daad.de/en/studying-in-germany/scholarships/daad-scholarships/",
-    "https://cscuk.fcdo.gov.uk/scholarships/commonwealth-masters-scholarships/",
-    "https://erasmus-plus.ec.europa.eu/opportunities/opportunities-for-individuals/students/erasmus-mundus-joint-masters",
+PAKISTAN_FLAGSHIP_PROGRAMS: tuple[dict[str, str], ...] = (
+    {
+        "name": "HEC Scholarships",
+        "provider": "Higher Education Commission (HEC) Pakistan",
+        "country": "Pakistan",
+        "degree_levels": "BS / MS / PhD",
+        "funding_type": "Fully Funded",
+        "official_url": "https://www.hec.gov.pk/english/scholarshipsgrants/Pages/default.aspx",
+    },
+    {
+        "name": "Fulbright Scholarship (USEFP)",
+        "provider": "USEFP — United States Educational Foundation in Pakistan",
+        "country": "United States",
+        "degree_levels": "MS / PhD",
+        "funding_type": "Fully Funded",
+        "official_url": "https://www.usefp.org/scholarships/fulbright-degree.cfm",
+    },
+    {
+        "name": "Chevening Scholarship",
+        "provider": "UK Foreign, Commonwealth & Development Office",
+        "country": "United Kingdom",
+        "degree_levels": "MS",
+        "funding_type": "Fully Funded",
+        "official_url": "https://www.chevening.org/scholarship/pakistan/",
+    },
+    {
+        "name": "DAAD Scholarships",
+        "provider": "German Academic Exchange Service (DAAD)",
+        "country": "Germany",
+        "degree_levels": "MS / PhD",
+        "funding_type": "Fully Funded",
+        "official_url": "https://www.daad.de/en/studying-in-germany/scholarships/daad-scholarships/",
+    },
+    {
+        "name": "Commonwealth Scholarships",
+        "provider": "Commonwealth Scholarship Commission (UK)",
+        "country": "United Kingdom",
+        "degree_levels": "MS",
+        "funding_type": "Fully Funded",
+        "official_url": "https://cscuk.fcdo.gov.uk/scholarships/commonwealth-masters-scholarships/",
+    },
+    {
+        "name": "Erasmus Mundus Joint Masters",
+        "provider": "European Union (Erasmus+)",
+        "country": "Europe",
+        "degree_levels": "MS",
+        "funding_type": "Fully Funded",
+        "official_url": "https://erasmus-plus.ec.europa.eu/opportunities/opportunities-for-individuals/students/erasmus-mundus-joint-masters",
+    },
 )
 
+PAKISTAN_PORTAL_URLS: tuple[str, ...] = tuple(p["official_url"] for p in PAKISTAN_FLAGSHIP_PROGRAMS)
+
 DEFAULT_PAKISTAN_CACHE_PATH = BASE_DIR / ".cache" / "pakistan_cache.json"
+
+
+def _build_curated_fallback_card(program: dict[str, str], *, today: date) -> dict[str, Any]:
+    """Build a safe fallback card with unverified last_verified=None when live fetch/LLM fails."""
+    return normalize_scholarship(
+        {
+            "name": program["name"],
+            "provider": program["provider"],
+            "country": program["country"],
+            "degree_levels": program["degree_levels"],
+            "funding_type": program["funding_type"],
+            "eligibility": MISSING_INFO_TEXT,
+            "required_documents": [MISSING_INFO_TEXT],
+            "deadline": UNCONFIRMED_DEADLINE_TEXT,
+            "deadline_iso": None,
+            "last_verified": None,
+            "official_url": program["official_url"],
+            "source_url": program["official_url"],
+            "source_snippet": "",
+            "eligibility_match": False,
+        },
+        today=today,
+    )
 
 
 def _build_pakistan_extraction_messages(
@@ -128,7 +195,7 @@ def _extract_cards_from_pages(
         item_copy["source_snippet"] = extract_source_snippet(page["text"])
         item_copy["last_verified"] = page["last_verified"]
         item_copy["eligibility_match"] = True
-        extracted.append(normalize_scholarship(item_copy, today=today))
+        extracted.append(normalize_scholarship(item_copy, page_text=page["text"], today=today))
     return extracted
 
 
@@ -138,55 +205,70 @@ def get_pakistan_scholarships(
     cache_path: Path | None = None,
     use_cache: bool = True,
 ) -> list[dict[str, Any]]:
-    """Fetch official Pakistan flagship scholarship pages, extract grounded cards, and sort."""
+    """Return all 6 flagship Pakistan scholarships using live official pages with curated fallback."""
     ref_today = today or date.today()
     cache_file = cache_path or DEFAULT_PAKISTAN_CACHE_PATH
-    cache_key = "pakistan_flagship_v4"
+    cache_key = "pakistan_flagship_v5"
 
     if use_cache:
         cached = _load_cached_entry(cache_key, cache_path=cache_file)
         if (
             isinstance(cached, list)
             and len(cached) == len(PAKISTAN_PORTAL_URLS)
-            and all(isinstance(item, dict) and item.get("source_snippet") for item in cached)
+            and all(isinstance(item, dict) and item.get("official_url") for item in cached)
         ):
             normalized = [normalize_scholarship(item, today=ref_today) for item in cached]
-            return sort_scholarships_by_deadline(filter_active_scholarships(normalized))
+            return sort_scholarships_by_deadline(normalized)
 
-    fetched_pages = fetch_pages_batch(list(PAKISTAN_PORTAL_URLS), max_pages=6)
-    if not fetched_pages:
-        raise RuntimeError("Could not fetch any official Pakistan scholarship pages.")
+    try:
+        fetched_pages = fetch_pages_batch(list(PAKISTAN_PORTAL_URLS), max_pages=6)
+    except Exception as exc:
+        logger.warning("Failed to fetch official Pakistan portal pages: %s", exc)
+        fetched_pages = []
 
-    grounded_cards: list[dict[str, Any]] = []
-    seen_urls: set[str] = set()
-    # Process in batches of 3 so every official portal fits comfortably within LLM token limits.
-    for start in range(0, len(fetched_pages), 3):
-        batch = fetched_pages[start : start + 3]
-        for card in _extract_cards_from_pages(batch, today=ref_today):
-            norm = _normalize_lookup_url(card["official_url"])
-            if norm not in seen_urls:
-                seen_urls.add(norm)
-                grounded_cards.append(card)
+    fetched_urls = {_normalize_lookup_url(p["url"]) for p in fetched_pages}
+    for url in PAKISTAN_PORTAL_URLS:
+        if _normalize_lookup_url(url) not in fetched_urls:
+            logger.warning("Pakistan programme page could not be fetched; using curated fallback for %s", url)
 
-    # Retry any fetched official page that the batch LLM call omitted.
-    missing_pages = [
-        p for p in fetched_pages if _normalize_lookup_url(p["url"]) not in seen_urls
-    ]
-    if missing_pages:
-        for card in _extract_cards_from_pages(missing_pages, today=ref_today):
-            norm = _normalize_lookup_url(card["official_url"])
-            if norm not in seen_urls:
-                seen_urls.add(norm)
-                grounded_cards.append(card)
+    cards_by_url: dict[str, dict[str, Any]] = {}
+    if fetched_pages:
+        for start in range(0, len(fetched_pages), 3):
+            batch = fetched_pages[start : start + 3]
+            try:
+                for card in _extract_cards_from_pages(batch, today=ref_today):
+                    norm = _normalize_lookup_url(card["official_url"])
+                    if norm not in cards_by_url and not card.get("is_expired"):
+                        cards_by_url[norm] = card
+            except Exception as exc:
+                logger.warning("LLM extraction failed for Pakistan batch (%s): %s", [p["url"] for p in batch], exc)
 
-    if not grounded_cards:
-        logger.error("No grounded Pakistan scholarship cards extracted from fetched pages.")
-        raise RuntimeError("No official Pakistan scholarship programmes could be extracted.")
+        # Retry any fetched official page omitted by the initial batch call.
+        missing_pages = [
+            p for p in fetched_pages if _normalize_lookup_url(p["url"]) not in cards_by_url
+        ]
+        if missing_pages:
+            try:
+                for card in _extract_cards_from_pages(missing_pages, today=ref_today):
+                    norm = _normalize_lookup_url(card["official_url"])
+                    if norm not in cards_by_url and not card.get("is_expired"):
+                        cards_by_url[norm] = card
+            except Exception as exc:
+                logger.warning("LLM retry failed for omitted Pakistan pages (%s): %s", [p["url"] for p in missing_pages], exc)
 
-    active = filter_active_scholarships(grounded_cards)
-    sorted_cards = sort_scholarships_by_deadline(active)
+    # Guarantee all 6 flagship programmes are returned even if live fetch/LLM failed for one or all.
+    all_cards: list[dict[str, Any]] = []
+    for program in PAKISTAN_FLAGSHIP_PROGRAMS:
+        norm = _normalize_lookup_url(program["official_url"])
+        card = cards_by_url.get(norm)
+        if card is None:
+            card = _build_curated_fallback_card(program, today=ref_today)
+        all_cards.append(card)
 
-    if use_cache and sorted_cards:
+    sorted_cards = sort_scholarships_by_deadline(filter_active_scholarships(all_cards))
+
+    # Only cache when all 6 live pages succeeded (never lock in temporary fallback-only states for 24h).
+    if use_cache and len(cards_by_url) == len(PAKISTAN_FLAGSHIP_PROGRAMS):
         _save_cached_entry(cache_key, sorted_cards, cache_path=cache_file)
 
     return sorted_cards
