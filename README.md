@@ -1,4 +1,4 @@
-# Scholarship Finder AI
+<img width="1128" height="526" alt="image" src="https://github.com/user-attachments/assets/7a79b824-9865-451c-a947-4ba980bd51e4" /># Scholarship Finder AI
 
 A web app that helps Pakistani students find scholarships from official sources.
 Select your degree level, field of study, and target country, and the app shows matching scholarships with eligibility, required documents, and a link to apply on the official site.
@@ -37,6 +37,8 @@ Select your degree level, field of study, and target country, and the app shows 
    ```
    GROQ_API_KEY=your_groq_key
    SERPER_API_KEY=your_serper_key
+   OPENROUTER_API_KEY=your_openrouter_key
+
    ```
 4. Run the app:
    ```
