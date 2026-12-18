@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import html
 import re
+import urllib.parse
 from datetime import date, datetime
 from typing import Any
 
 VERIFICATION_NOTE = "Please verify all details and deadlines on the official website."
 UNCONFIRMED_DEADLINE_TEXT = "Check official website for current cycle"
+MISSING_INFO_TEXT = "See the official page for details"
 URGENT_DAYS = 7
 CLOSING_SOON_DAYS = 30
 OUTDATED_VERIFICATION_DAYS = 30
@@ -39,11 +42,51 @@ def parse_iso_date(value: str | None) -> date | None:
         return None
 
 
+def extract_approximate_month_label(deadline_text: str | None) -> str | None:
+    """Format vague/monthly deadline hints cleanly without treating them as confirmed dates."""
+    if not deadline_text or not isinstance(deadline_text, str):
+        return None
+    text = deadline_text.strip()
+    lowered = text.lower()
+    is_vague = any(
+        kw in lowered
+        for kw in (
+            "generally",
+            "usually",
+            "around",
+            "approx",
+            "estimated",
+            "end of",
+            "start of",
+            "beginning of",
+            "mid-",
+            "mid ",
+            "early ",
+            "late ",
+        )
+    )
+    month_names = "|".join(_MONTHS.keys())
+    month_match = re.search(rf"\b({month_names})\b", lowered)
+    if not month_match:
+        return None
+    # Only convert when no exact YYYY-MM-DD or Day+Month+Year is present, or text is explicitly approximate.
+    if is_vague or not infer_deadline_iso(text):
+        month_num = _MONTHS[month_match.group(1)]
+        full_month = date(2000, month_num, 1).strftime("%B")
+        return f"Usually around {full_month} (check official page)"
+    return None
+
+
 def infer_deadline_iso(deadline_text: str | None, *, today: date | None = None) -> str | None:
     """Infer YYYY-MM-DD only when an explicit month, day, and year are present."""
     if not deadline_text or not isinstance(deadline_text, str):
         return None
     text = deadline_text.lower()
+    if any(
+        kw in text
+        for kw in ("generally", "usually", "around", "approx", "estimated", "~")
+    ):
+        return None
 
     iso_match = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", text)
     if iso_match and parse_iso_date(iso_match.group(1)):
@@ -110,6 +153,136 @@ def _normalize_funding_type(value: Any) -> str:
     return "Fully Funded"
 
 
+_PORTAL_NAME_OVERRIDES: dict[str, str] = {
+    "hec.gov.pk": "HEC Scholarships",
+    "usefp.org": "Fulbright Scholarship (USEFP)",
+    "chevening.org": "Chevening Scholarship",
+    "daad.de": "DAAD Scholarships",
+    "daad.pk": "DAAD Scholarships",
+    "cscuk.fcdo.gov.uk": "Commonwealth Scholarships",
+    "erasmus-plus.ec.europa.eu": "Erasmus Mundus Joint Masters",
+}
+
+_GENERIC_PORTAL_TITLES: set[str] = {
+    "scholarships home",
+    "scholarships",
+    "scholarships & funding",
+    "scholarships archive",
+    "scholarships and funding",
+    "home",
+}
+
+
+def clean_scholarship_name(raw_name: Any, official_url: str = "") -> str:
+    """Clean extracted scholarship titles by removing site suffixes and generic portal labels."""
+    text = html.unescape(str(raw_name or "")).strip()
+    text = re.sub(r"\s+", " ", text)
+
+    # Strip trailing site suffixes like ' | Chevening', ' - DAAD', ' - Erasmus+', etc.
+    for sep in (" | ", " • ", " — ", " – "):
+        if sep in text:
+            head = text.split(sep, 1)[0].strip()
+            if len(head) >= 4:
+                text = head
+
+    text = re.sub(
+        r"\s+-\s+(?:DAAD|Erasmus\+|An Overview|Commonwealth Scholarship Commission in the UK|USEFP|Chevening)$",
+        "",
+        text,
+        flags=re.I,
+    ).strip()
+
+    # Strip trailing ' - DAAD' if chained (e.g. 'DAAD Scholarships - An Overview - DAAD')
+    text = re.sub(
+        r"\s+-\s+(?:DAAD|Erasmus\+|An Overview|Commonwealth Scholarship Commission in the UK|USEFP|Chevening)$",
+        "",
+        text,
+        flags=re.I,
+    ).strip()
+
+    # Unwrap country-prefixed parenthetical titles like 'Pakistan (Chevening Scholarship)'
+    paren_match = re.match(r"^Pakistan\s*\(([^)]+)\)$", text, flags=re.I)
+    if paren_match:
+        text = paren_match.group(1).strip()
+
+    # Strip leading 'USEFP - ' prefix
+    text = re.sub(r"^USEFP\s*[-–—]\s*", "", text, flags=re.I).strip()
+
+    host = urllib.parse.urlparse(official_url).netloc.lower() if official_url else ""
+    if "usefp.org" in host and text.lower() in {"fulbright degree", "fulbright degree program"}:
+        return "Fulbright Scholarship (USEFP)"
+    if "cscuk.fcdo.gov.uk" in host and "commonwealth" in text.lower():
+        return "Commonwealth Scholarships"
+    if "erasmus-plus.ec.europa.eu" in host and "erasmus mundus joint masters" in text.lower():
+        return "Erasmus Mundus Joint Masters"
+
+    if not text or text.lower() in _GENERIC_PORTAL_TITLES:
+        for domain, clean_title in _PORTAL_NAME_OVERRIDES.items():
+            if host == domain or host.endswith(f".{domain}"):
+                return clean_title
+
+    return text or "Untitled Scholarship"
+
+
+def is_general_listing_url(url: str, title: str = "") -> bool:
+    """Return True when the URL points to a general directory/listing page rather than a specific programme."""
+    if not url or url == "#":
+        return True
+    parsed = urllib.parse.urlparse(url.strip())
+    path = parsed.path.lower().rstrip("/")
+    query = parsed.query.lower()
+    combined_title = f"{title}".lower()
+
+    # Specific detail/programme query params or known single-programme pages
+    if "detail=" in query or "award/" in path or "?id=" in query:
+        return False
+    if any(
+        specific in path
+        for specific in (
+            "/scholarship/pakistan",
+            "/scholarships/fulbright-degree",
+            "/scholarships/commonwealth-masters-scholarships",
+            "/erasmus-mundus-joint-masters",
+            "/great-scholarships/pakistan",
+            "/great-scholarship",
+            "/ucl-global-scholarships",
+        )
+    ):
+        return False
+
+    listing_path_markers = (
+        "/default.aspx",
+        "/scholarships",
+        "/scholarships-funding",
+        "/scholarships-and-other-funding",
+        "/scholarships-and-other-funding-for-international-students",
+        "/daad-scholarships",
+        "/find-funding",
+        "/funding",
+        "/guidelines/",
+        "/daad-scholarship-programmes-for-pakistan",
+        "/scholarships-a-z-listing",
+        "/search-results",
+    )
+    if any(path.endswith(marker) or path.endswith(marker.rstrip("/")) for marker in listing_path_markers):
+        return True
+    if any(
+        kw in combined_title
+        for kw in (
+            "programmes for pakistan",
+            "scholarships archive",
+            "scholarships home",
+            "scholarships - an overview",
+            "scholarships and other funding",
+            "guideline for",
+            "a-z listing",
+            "all scholarships",
+        )
+    ):
+        return True
+    return False
+
+
 def _normalize_url(value: Any) -> str:
     """Allow only safe http/https URLs; otherwise return '#'."""
     url = str(value or "").strip()
@@ -119,21 +292,25 @@ def _normalize_url(value: Any) -> str:
 
 
 def _normalize_documents(value: Any) -> list[str]:
-    """Normalize required documents into a clean list of short strings."""
+    """Normalize required documents strictly from extracted values; never fill generic templates."""
+    placeholders = {"null", "none", "n/a", "na", "unknown", "not specified", "not mentioned"}
     if isinstance(value, list):
-        docs = [str(item).strip() for item in value if str(item).strip()]
+        docs = [
+            str(item).strip()
+            for item in value
+            if str(item).strip() and str(item).strip().lower() not in placeholders
+        ]
     elif isinstance(value, str):
-        docs = [part.strip(" -•") for part in value.split(",") if part.strip()]
+        docs = [
+            part.strip(" -•")
+            for part in value.split(",")
+            if part.strip() and part.strip(" -•").lower() not in placeholders
+        ]
     else:
         docs = []
 
     if not docs:
-        return [
-            "Academic Transcripts & Degree Certificate",
-            "Statement of Purpose (SOP)",
-            "Letters of Recommendation",
-            "Valid Passport / CNIC",
-        ]
+        return [MISSING_INFO_TEXT]
     return docs[:6]
 
 
@@ -147,10 +324,16 @@ def normalize_scholarship(
 
     deadline_display = str(raw.get("deadline") or "").strip()
     unconfirmed_placeholders = {"null", "none", "n/a", "na", "unknown", "tba", "not specified"}
-    if (
-        deadline_display.lower() in unconfirmed_placeholders
-        or "~" in deadline_display
-        or any(word in deadline_display.lower() for word in ("approx", "estimated", "usually"))
+    approx_month_label = extract_approximate_month_label(deadline_display)
+
+    if deadline_display.lower() in unconfirmed_placeholders:
+        deadline_display = ""
+        deadline_iso = None
+    elif approx_month_label is not None:
+        deadline_display = approx_month_label
+        deadline_iso = None
+    elif "~" in deadline_display or any(
+        word in deadline_display.lower() for word in ("approx", "estimated", "usually", "generally")
     ):
         deadline_display = ""
         deadline_iso = None
@@ -159,7 +342,7 @@ def normalize_scholarship(
 
     if isinstance(deadline_iso, str) and not parse_iso_date(deadline_iso):
         deadline_iso = None
-    if not deadline_iso:
+    if not deadline_iso and approx_month_label is None:
         deadline_iso = infer_deadline_iso(deadline_display, today=ref_today)
 
     days_remaining, urgency_status, is_urgent, is_closing_soon, is_expired = (
@@ -175,18 +358,39 @@ def normalize_scholarship(
         is_urgent = False
         is_closing_soon = False
 
-    last_verified = str(raw.get("last_verified") or ref_today.isoformat()).strip()
-    is_outdated = is_verification_outdated(last_verified, today=ref_today)
+    raw_verified = raw.get("last_verified")
+    last_verified: str | None = None
+    if isinstance(raw_verified, str) and raw_verified.strip():
+        last_verified = raw_verified.strip()
+    is_outdated = is_verification_outdated(last_verified, today=ref_today) if last_verified else False
+
+    raw_elig = str(raw.get("eligibility") or "").strip()
+    if not raw_elig or raw_elig.lower() in {"null", "none", "n/a", "na", "unknown", "not specified"}:
+        eligibility = MISSING_INFO_TEXT
+    else:
+        eligibility = raw_elig
+
+    has_real_eligibility = eligibility != MISSING_INFO_TEXT
+    eligibility_match = bool(raw.get("eligibility_match")) and has_real_eligibility
+
+    official_url = _normalize_url(raw.get("official_url"))
+    source_url = _normalize_url(raw.get("source_url") or official_url)
+    source_snippet = str(raw.get("source_snippet") or "").strip()
+    cleaned_name = clean_scholarship_name(raw.get("name"), official_url)
+    is_listing_page = (
+        bool(raw["is_listing_page"])
+        if "is_listing_page" in raw
+        else is_general_listing_url(official_url, cleaned_name)
+    )
 
     return {
-        "name": str(raw.get("name") or "Untitled Scholarship").strip(),
+        "name": cleaned_name,
         "provider": str(raw.get("provider") or "").strip(),
         "country": str(raw.get("country") or "").strip(),
         "degree_levels": str(raw.get("degree_levels") or "").strip(),
         "funding_type": _normalize_funding_type(raw.get("funding_type")),
-        "eligibility": str(
-            raw.get("eligibility") or "See official website for full eligibility criteria."
-        ).strip(),
+        "eligibility": eligibility,
+        "eligibility_match": eligibility_match,
         "required_documents": _normalize_documents(raw.get("required_documents")),
         "deadline": deadline_display,
         "deadline_iso": deadline_iso,
@@ -197,7 +401,10 @@ def normalize_scholarship(
         "is_expired": is_expired,
         "last_verified": last_verified,
         "is_outdated": is_outdated,
-        "official_url": _normalize_url(raw.get("official_url")),
+        "official_url": official_url,
+        "source_url": source_url,
+        "source_snippet": source_snippet,
+        "is_listing_page": is_listing_page,
         "verification_note": VERIFICATION_NOTE,
     }
 

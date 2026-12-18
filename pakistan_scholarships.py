@@ -1,191 +1,192 @@
-"""Curated Pakistan-specific flagship scholarships verified against official portals.
-
-Deadlines are NEVER estimated with '~' or guessed. Whenever a current-cycle
-deadline cannot be confirmed from the official page, the card displays
-'Check official website for current cycle' alongside the `last_verified` date.
-"""
+"""Live official-page fetcher for Pakistan flagship scholarships (no hardcoded sample data)."""
 
 from __future__ import annotations
 
-import re
-import urllib.request
-from datetime import date, datetime
+import logging
+from datetime import date
+from pathlib import Path
+from typing import Any
 
+from config import BASE_DIR
+from llm_client import generate_completion
 from scholarship_schema import (
+    MISSING_INFO_TEXT,
+    UNCONFIRMED_DEADLINE_TEXT,
     filter_active_scholarships,
     normalize_scholarship,
     sort_scholarships_by_deadline,
 )
+from search_agent import (
+    _extract_json_payload,
+    _load_cached_entry,
+    _normalize_lookup_url,
+    _save_cached_entry,
+    extract_source_snippet,
+    fetch_pages_batch,
+)
 
-FALLBACK_DEADLINE_TEXT = "Check official website for current cycle"
-LAST_VERIFIED_DATE = "2026-11-25"
+logger = logging.getLogger(__name__)
+
+PAKISTAN_PORTAL_URLS: tuple[str, ...] = (
+    "https://www.hec.gov.pk/english/scholarshipsgrants/Pages/default.aspx",
+    "https://www.usefp.org/scholarships/fulbright-degree.cfm",
+    "https://www.chevening.org/scholarship/pakistan/",
+    "https://www.daad.de/en/studying-in-germany/scholarships/daad-scholarships/",
+    "https://cscuk.fcdo.gov.uk/scholarships/commonwealth-masters-scholarships/",
+    "https://erasmus-plus.ec.europa.eu/opportunities/opportunities-for-individuals/students/erasmus-mundus-joint-masters",
+)
+
+DEFAULT_PAKISTAN_CACHE_PATH = BASE_DIR / ".cache" / "pakistan_cache.json"
 
 
-def _extract_confirmed_usefp_deadline(today: date) -> tuple[str, str | None]:
-    """Check USEFP's official Fulbright page for an open future deadline; never guess."""
-    url = "https://www.usefp.org/scholarships/fulbright-degree.cfm"
-    try:
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-        )
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
-    except Exception:
-        return FALLBACK_DEADLINE_TEXT, None
+def _build_pakistan_extraction_messages(
+    fetched_pages: list[dict[str, str]],
+    *,
+    today: date,
+) -> list[dict[str, str]]:
+    """Prompt the LLM to extract cards strictly from the fetched official Pakistan pages."""
+    pages_block = "\n\n".join(
+        f"=== PAGE {idx} ===\n"
+        f"URL: {p['url']}\n"
+        f"Page Title: {p['title']}\n"
+        f"Page H1: {p['h1']}\n"
+        f"Page Text:\n{p['text'][:1600]}"
+        for idx, p in enumerate(fetched_pages, start=1)
+    )
 
-    text = re.sub(r"<[^>]+>", " ", html)
-    text = re.sub(r"\s+", " ", text)
-    if re.search(r"Current Status\s+Closed", text, re.I):
-        return FALLBACK_DEADLINE_TEXT, None
+    system_prompt = (
+        "You are an expert Scholarship Advisor for Pakistani students. "
+        "Return ONLY valid JSON with a top-level key 'scholarships' containing EXACTLY ONE card for EACH of the provided Official Pages. "
+        "STRICT RULES:\n"
+        "1. Extract every detail ONLY from the provided Page Text.\n"
+        "2. 'name' MUST be the clean scholarship programme name from the page WITHOUT any trailing site/brand suffix like ' | Chevening' or ' - DAAD'.\n"
+        f"3. If eligibility or required_documents are NOT explicitly stated in Page Text, set eligibility to '{MISSING_INFO_TEXT}' "
+        f"and required_documents to ['{MISSING_INFO_TEXT}']. NEVER invent generic documents.\n"
+        f"4. DEADLINE RULE: Set deadline_iso (YYYY-MM-DD) ONLY if an explicit active/upcoming closing date is confirmed in Page Text "
+        f"(relative to Today's Date: {today.isoformat()}). If the cycle is closed, varies by programme, or has no confirmed upcoming date, "
+        f"set deadline to '{UNCONFIRMED_DEADLINE_TEXT}' and deadline_iso to null. NEVER use '~' or guess.\n"
+        "5. 'official_url' MUST be copied verbatim from one of the provided URL fields. Return a card for every single URL provided.\n"
+        "Every object inside 'scholarships' MUST have:\n"
+        "- name (string)\n"
+        "- provider (string)\n"
+        "- country (string)\n"
+        "- degree_levels (string, e.g. 'BS / MS / PhD' or 'MS / PhD' if stated on page, else '')\n"
+        "- funding_type ('Fully Funded' or 'Partial')\n"
+        "- eligibility (string)\n"
+        "- required_documents (array of strings)\n"
+        "- deadline (string)\n"
+        "- deadline_iso (string YYYY-MM-DD or null)\n"
+        "- official_url (string)"
+    )
 
-    match = re.search(r"Deadline\s+([A-Za-z]+\s+\d{1,2},\s+\d{4})", text, re.I)
-    if not match:
-        return FALLBACK_DEADLINE_TEXT, None
+    user_prompt = (
+        f"Today's Date: {today.isoformat()}\n\n"
+        f"Fetched Official Pages ({len(fetched_pages)} total — return {len(fetched_pages)} items):\n{pages_block}\n\n"
+        "Return ONLY the JSON object."
+    )
 
-    raw_date = match.group(1).strip()
-    try:
-        parsed = datetime.strptime(raw_date, "%B %d, %Y").date()
-    except ValueError:
-        return FALLBACK_DEADLINE_TEXT, None
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
 
-    if parsed >= today:
-        return raw_date, parsed.isoformat()
-    return FALLBACK_DEADLINE_TEXT, None
+
+def _extract_cards_from_pages(
+    pages: list[dict[str, str]],
+    *,
+    today: date,
+) -> list[dict[str, Any]]:
+    """Run LLM extraction on a small batch of fetched pages and ground against page URLs."""
+    if not pages:
+        return []
+    pages_by_url = {_normalize_lookup_url(p["url"]): p for p in pages}
+    messages = _build_pakistan_extraction_messages(pages, today=today)
+    llm_result = generate_completion(
+        messages,
+        temperature=0.1,
+        max_tokens=4096,
+        json_mode=True,
+    )
+    raw_items = _extract_json_payload(llm_result.content)
+
+    extracted: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for raw_item in raw_items:
+        norm_url = _normalize_lookup_url(str(raw_item.get("official_url") or ""))
+        page = pages_by_url.get(norm_url)
+        if page is None or norm_url in seen_urls:
+            continue
+        seen_urls.add(norm_url)
+
+        item_copy = dict(raw_item)
+        if not str(item_copy.get("name") or "").strip():
+            item_copy["name"] = page["h1"] or page["title"]
+        if "hec.gov.pk" in page["url"] and "default.aspx" in page["url"].lower():
+            item_copy["name"] = page["title"] or "HEC Scholarships"
+        item_copy["official_url"] = page["url"]
+        item_copy["source_url"] = page["url"]
+        item_copy["source_snippet"] = extract_source_snippet(page["text"])
+        item_copy["last_verified"] = page["last_verified"]
+        item_copy["eligibility_match"] = True
+        extracted.append(normalize_scholarship(item_copy, today=today))
+    return extracted
 
 
 def get_pakistan_scholarships(
     *,
     today: date | None = None,
-    live_check: bool = False,
-) -> list[dict]:
-    """Return the 6 featured Pakistan-specific scholarships without estimated deadlines."""
+    cache_path: Path | None = None,
+    use_cache: bool = True,
+) -> list[dict[str, Any]]:
+    """Fetch official Pakistan flagship scholarship pages, extract grounded cards, and sort."""
     ref_today = today or date.today()
-    verified_date = ref_today.isoformat() if live_check else LAST_VERIFIED_DATE
+    cache_file = cache_path or DEFAULT_PAKISTAN_CACHE_PATH
+    cache_key = "pakistan_flagship_v4"
 
-    usefp_deadline = FALLBACK_DEADLINE_TEXT
-    usefp_iso: str | None = None
-    if live_check:
-        usefp_deadline, usefp_iso = _extract_confirmed_usefp_deadline(ref_today)
+    if use_cache:
+        cached = _load_cached_entry(cache_key, cache_path=cache_file)
+        if (
+            isinstance(cached, list)
+            and len(cached) == len(PAKISTAN_PORTAL_URLS)
+            and all(isinstance(item, dict) and item.get("source_snippet") for item in cached)
+        ):
+            normalized = [normalize_scholarship(item, today=ref_today) for item in cached]
+            return sort_scholarships_by_deadline(filter_active_scholarships(normalized))
 
-    # Verified directly against official domains on 2026-11-25:
-    # - hec.gov.pk: multiple scheme-specific calls (no single universal deadline)
-    # - usefp.org: 2027 cycle closed April 1, 2026; next cycle not yet announced
-    # - chevening.org: 2027-2028 cycle closed October 6, 2026; next cycle not yet announced
-    # - daad.de: deadlines vary by individual DAAD programme in the database
-    # - cscuk.fcdo.gov.uk: 2027/2028 cycle closed October 20, 2026; next cycle not yet announced
-    # - erasmus-plus.ec.europa.eu: no single central deadline; each consortium sets its own
-    raw_programs = [
-        {
-            "name": "HEC Scholarships (Pakistan)",
-            "provider": "Higher Education Commission (HEC) Pakistan",
-            "country": "Pakistan & Overseas",
-            "degree_levels": "BS / MS / PhD",
-            "funding_type": "Fully Funded",
-            "eligibility": "Pakistani/AJK nationals meeting scheme-specific HEC merit, minimum GPA/percentage, and GAT/HAT requirements.",
-            "required_documents": [
-                "HEC Attested Transcripts & Degrees",
-                "CNIC & Domicile Certificate",
-                "GAT / HAT Score Card",
-                "Research Proposal (for MS/PhD)",
-            ],
-            "deadline": FALLBACK_DEADLINE_TEXT,
-            "deadline_iso": None,
-            "last_verified": verified_date,
-            "official_url": "https://www.hec.gov.pk/english/scholarshipsgrants/Pages/default.aspx",
-        },
-        {
-            "name": "Fulbright Scholarship (USEFP)",
-            "provider": "United States Educational Foundation in Pakistan",
-            "country": "United States",
-            "degree_levels": "MS / PhD",
-            "funding_type": "Fully Funded",
-            "eligibility": "Pakistani citizens residing in Pakistan with strong academics, GRE score, and commitment to return after degree completion.",
-            "required_documents": [
-                "Official University Transcripts",
-                "GRE General Score Report",
-                "3 Reference Letters",
-                "Personal Statement & Study Objective",
-            ],
-            "deadline": usefp_deadline,
-            "deadline_iso": usefp_iso,
-            "last_verified": verified_date,
-            "official_url": "https://www.usefp.org/scholarships/fulbright-degree.cfm",
-        },
-        {
-            "name": "Chevening Scholarships",
-            "provider": "UK Foreign, Commonwealth & Development Office",
-            "country": "United Kingdom",
-            "degree_levels": "MS (1-Year Master's)",
-            "funding_type": "Fully Funded",
-            "eligibility": "Pakistani citizens with an undergraduate degree, at least 2 years (2,800 hours) of work experience, and UK university offers.",
-            "required_documents": [
-                "Undergraduate Transcripts & Degree",
-                "2 Reference Letters",
-                "3 UK University Course Choices",
-                "Valid Pakistani Passport",
-            ],
-            "deadline": FALLBACK_DEADLINE_TEXT,
-            "deadline_iso": None,
-            "last_verified": verified_date,
-            "official_url": "https://www.chevening.org/scholarship/pakistan/",
-        },
-        {
-            "name": "DAAD Scholarships (Germany)",
-            "provider": "German Academic Exchange Service (DAAD)",
-            "country": "Germany",
-            "degree_levels": "MS / PhD",
-            "funding_type": "Fully Funded",
-            "eligibility": "Pakistani graduates meeting programme-specific academic records and language requirements listed in the DAAD Scholarship Database.",
-            "required_documents": [
-                "Europass CV & Motivation Letter",
-                "Attested Degrees & Transcripts",
-                "Language Certificate (IELTS / TestDaF)",
-                "Employer / Academic References",
-            ],
-            "deadline": FALLBACK_DEADLINE_TEXT,
-            "deadline_iso": None,
-            "last_verified": verified_date,
-            "official_url": "https://www.daad.de/en/studying-in-germany/scholarships/",
-        },
-        {
-            "name": "Commonwealth Scholarships",
-            "provider": "Commonwealth Scholarship Commission (CSC) UK",
-            "country": "United Kingdom",
-            "degree_levels": "MS / PhD",
-            "funding_type": "Fully Funded",
-            "eligibility": "Pakistani citizens unable to afford UK study without aid, nominated via HEC Pakistan with strong academic merit.",
-            "required_documents": [
-                "HEC Portal Nomination Application",
-                "Academic Transcripts & Certificates",
-                "2 Reference Letters",
-                "Development Impact Statement",
-            ],
-            "deadline": FALLBACK_DEADLINE_TEXT,
-            "deadline_iso": None,
-            "last_verified": verified_date,
-            "official_url": "https://cscuk.fcdo.gov.uk/scholarships/",
-        },
-        {
-            "name": "Erasmus Mundus Joint Masters",
-            "provider": "European Commission (Erasmus+)",
-            "country": "Europe (Multi-Country)",
-            "degree_levels": "MS",
-            "funding_type": "Fully Funded",
-            "eligibility": "Pakistani students holding a Bachelor's degree (16 years education preferred) meeting consortium GPA and English proficiency rules.",
-            "required_documents": [
-                "Bachelor's Degree & Transcripts",
-                "IELTS / TOEFL Score Report",
-                "Motivation Letter & CV",
-                "2 Academic Recommendation Letters",
-            ],
-            "deadline": FALLBACK_DEADLINE_TEXT,
-            "deadline_iso": None,
-            "last_verified": verified_date,
-            "official_url": "https://erasmus-plus.ec.europa.eu/opportunities/opportunities-for-individuals/students/erasmus-mundus-joint-masters",
-        },
+    fetched_pages = fetch_pages_batch(list(PAKISTAN_PORTAL_URLS), max_pages=6)
+    if not fetched_pages:
+        raise RuntimeError("Could not fetch any official Pakistan scholarship pages.")
+
+    grounded_cards: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    # Process in batches of 3 so every official portal fits comfortably within LLM token limits.
+    for start in range(0, len(fetched_pages), 3):
+        batch = fetched_pages[start : start + 3]
+        for card in _extract_cards_from_pages(batch, today=ref_today):
+            norm = _normalize_lookup_url(card["official_url"])
+            if norm not in seen_urls:
+                seen_urls.add(norm)
+                grounded_cards.append(card)
+
+    # Retry any fetched official page that the batch LLM call omitted.
+    missing_pages = [
+        p for p in fetched_pages if _normalize_lookup_url(p["url"]) not in seen_urls
     ]
+    if missing_pages:
+        for card in _extract_cards_from_pages(missing_pages, today=ref_today):
+            norm = _normalize_lookup_url(card["official_url"])
+            if norm not in seen_urls:
+                seen_urls.add(norm)
+                grounded_cards.append(card)
 
-    normalized = [normalize_scholarship(item, today=ref_today) for item in raw_programs]
-    active = filter_active_scholarships(normalized)
-    return sort_scholarships_by_deadline(active)
+    if not grounded_cards:
+        logger.error("No grounded Pakistan scholarship cards extracted from fetched pages.")
+        raise RuntimeError("No official Pakistan scholarship programmes could be extracted.")
+
+    active = filter_active_scholarships(grounded_cards)
+    sorted_cards = sort_scholarships_by_deadline(active)
+
+    if use_cache and sorted_cards:
+        _save_cached_entry(cache_key, sorted_cards, cache_path=cache_file)
+
+    return sorted_cards

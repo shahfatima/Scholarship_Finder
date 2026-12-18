@@ -129,3 +129,31 @@ All buttons share:
 - User messages aligned right with `#0F5132` background and `#FFFFFF` text (`border-radius: 14px 14px 4px 14px`).
 - AI messages aligned left with `#FFFFFF` background, `1px solid #E5E7EB` border, and `#111827` text (`border-radius: 14px 14px 14px 4px`).
 - Clearly separate AI-generated advice with an `#ECFDF5` or `#DBEAFE` badge and remind students to verify final deadlines on official portals.
+
+### Status Banners, Urgency Badges & Deadline Filter
+- **Urgency Badges (`.badge`):**
+  - `Last X days` (`0–7` days remaining): `#FEE2E2` background, `#B91C1C` text.
+  - `Closing Soon` (`8–30` days remaining): `#FEF3C7` background, `#B45309` text.
+  - Cards with unconfirmed deadlines (`Check official website for current cycle`) omit countdowns and urgency badges.
+- **Deadline Box & Verification Warning:**
+  - `.deadline-box`: `#F3F4F6` background, `10px` radius, `10px 12px` padding, `JetBrains Mono` for deadline and `Last verified: YYYY-MM-DD`.
+  - `.outdated-warning`: `#FEF3C7` background, `#B45309` text, `10px` radius, `8px 10px` padding when `last_verified` is older than 30 days.
+- **Status Banners (`.status-banner`, `10px` radius, `14px 16px` padding):**
+  - `.status-banner.info`: `#DBEAFE` background, `#1D4ED8` text, `1px solid #93C5FD` border (search broadening explanations).
+  - `.status-banner.warning`: `#FEF3C7` background, `#B45309` text, `1px solid #FCD34D` border (Serper quota/HTTP 429 fallback notices).
+  - `.status-banner.official`: `#ECFDF5` background, `#0F5132` text, `1px solid #A7F3D0` border (official government scholarship portal callouts).
+  - `.status-banner.error`: `#FEE2E2` background, `#B91C1C` text, `1px solid #FCA5A5` border (errors and empty verified-results states).
+- **Results Filter Control (`.filter-select`):**
+  - `Deadline within:` dropdown (`All`, `7 days`, `30 days`, `90 days`) aligned in the results header using standard input tokens (`1px solid #D1D5DB`, `10px` radius, `min-height: 44px`).
+
+### Hero Full-Width Layout & Single Shared Card Component
+- **Full-Width Hero (`.hero-intro`):** Badge, `<h1>` headline (`Plus Jakarta Sans`, `700`, `clamp(2rem, 3.1vw, 2.75rem)`, `line-height: 1.15`, `letter-spacing: -0.02em`), and summary paragraph (`Inter`, `400`) span the full `1200px` container width (2-line desktop headline, 1–2 line lead, search form card directly below in the same width). Below `900px`, font sizes scale down cleanly (`clamp(1.55rem, 4.5vw, 2.1rem)` for `h1`) with zero horizontal overflow.
+- **Single Shared Card Component (`.scholarship-card`):** All programmes — both search results and the 6 Pakistan flagship programmes (HEC, Fulbright, Chevening, DAAD, Commonwealth, Erasmus Mundus) — render once using the single unified `.scholarship-card` layout (deadline box, eligibility, required documents, collapsible `"Source text"` proof drawer with verbatim `source_snippet` and `source_url`, `"Apply on Official Site"` button) inside `.cards-grid`, with no duplicate compact preview row.
+
+### Search Progress Steps & Motion Rules
+- **Search Progress Stepper (`.search-progress`) & Collapsible Search Details (`.search-details`):** Displays real backend search stages (`Searching portals` -> `Fetching official pages` -> `Analyzing eligibility` -> optional `Broadening search`) plus evaluated URL traces (`.search-url-trace`, showing fetched status and acceptance/rejection reason for each discovered URL) in `#FFFFFF` card surface with `1px solid #E5E7EB` border and `#0F5132` active indicator. Once search finishes, `.search-details` collapses behind a compact clickable `"Search details"` summary line so result cards stay at the top.
+- **Low-Results Official Portal Guidance (`.low-results-portal`):** Shown below the results grid when fewer than 3 verified cards are found, pairing the `"Try a broader field or another country"` hint with the target country's official government scholarship portal link.
+- **Purposeful Motion (Vanilla CSS/JS only, disabled under `prefers-reduced-motion: reduce`):**
+  - **Card Cursor Tilt & Hover Lift (`.scholarship-card`):** Subtle pointer-tracking 3D tilt (max `±4°`) paired with `-3px` hover lift on `(pointer: fine)` devices (disabled on touch).
+  - **Scroll Reveal (`.scroll-reveal`):** Subtle vertical rise (`14px`) and opacity fade-in triggered via `IntersectionObserver`.
+  - **Closing Soon Pulse:** `.badge-closing-soon` applies a gentle ring pulse (`#D97706` / `#FEF3C7`).

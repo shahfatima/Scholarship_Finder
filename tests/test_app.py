@@ -5,19 +5,23 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import urllib.error
 import urllib.request
 from datetime import date
+from pathlib import Path
 from unittest.mock import patch
 
-from config import BASE_DIR, get_groq_api_key, get_openrouter_api_key
+from config import BASE_DIR, get_groq_api_key, get_openrouter_api_key, get_serper_api_key
 from llm_client import LLMProviderError, generate_completion
-from pakistan_scholarships import get_pakistan_scholarships
+from pakistan_scholarships import PAKISTAN_PORTAL_URLS, get_pakistan_scholarships
 from scholarship_schema import (
+    MISSING_INFO_TEXT,
     UNCONFIRMED_DEADLINE_TEXT,
     VERIFICATION_NOTE,
+    clean_scholarship_name,
     filter_active_scholarships,
     infer_deadline_iso,
     normalize_scholarship,
@@ -26,11 +30,20 @@ from scholarship_schema import (
 from search_agent import (
     NO_VERIFIED_OFFICIAL_RESULTS_MSG,
     ScholarshipSearchQuery,
+    SerperQuotaExceededError,
     _extract_json_payload,
     _gather_web_results,
     _is_official_domain,
+    _is_pakistan_excluded,
+    _load_cached_results,
+    _make_cache_key,
+    _save_cached_results,
     broaden_field_of_study,
     build_search_queries,
+    country_to_gl,
+    fetch_page_content,
+    fetch_pages_batch,
+    fetch_web_results,
     find_scholarships,
     get_official_country_program,
     is_official_scholarship_url,
@@ -41,8 +54,10 @@ class TestConfigAndEnv(unittest.TestCase):
     def test_env_keys_and_gitignore(self) -> None:
         self.assertTrue(get_groq_api_key(required=True))
         self.assertTrue(get_openrouter_api_key(required=False))
+        self.assertTrue(get_serper_api_key(required=False))
         gitignore = (BASE_DIR / ".gitignore").read_text(encoding="utf-8")
         self.assertIn(".env", gitignore.splitlines())
+        self.assertIn(".cache/", gitignore.splitlines())
 
 
 class TestLLMFallback(unittest.TestCase):
@@ -125,6 +140,7 @@ class TestDeadlineAndOutdatedRules(unittest.TestCase):
 
     def test_approx_tilde_deadline_sanitized(self) -> None:
         ref = date(2026, 11, 25)
+        # Approx tilde sanitized and missing fields never filled with generic templates
         approx = normalize_scholarship(
             {"name": "Approx", "deadline": "Annual Cycle (~2027-05-14)", "deadline_iso": "2027-05-14"},
             today=ref,
@@ -132,11 +148,91 @@ class TestDeadlineAndOutdatedRules(unittest.TestCase):
         self.assertEqual(approx["deadline"], UNCONFIRMED_DEADLINE_TEXT)
         self.assertIsNone(approx["deadline_iso"])
         self.assertIsNone(approx["days_remaining"])
+        self.assertIsNone(approx["last_verified"])
+        self.assertEqual(approx["eligibility"], MISSING_INFO_TEXT)
+        self.assertEqual(approx["required_documents"], [MISSING_INFO_TEXT])
+
+    def test_clean_scholarship_name_strips_suffixes_and_generic_titles(self) -> None:
+        self.assertEqual(
+            clean_scholarship_name("Scholarships Home", "https://www.hec.gov.pk/english/scholarshipsgrants/Pages/default.aspx"),
+            "HEC Scholarships",
+        )
+        self.assertEqual(
+            clean_scholarship_name("Pakistan (Chevening Scholarship) | Chevening", "https://www.chevening.org/scholarship/pakistan/"),
+            "Chevening Scholarship",
+        )
+        self.assertEqual(
+            clean_scholarship_name("DAAD Scholarships - An Overview - DAAD", "https://www.daad.de/en/studying-in-germany/scholarships/daad-scholarships/"),
+            "DAAD Scholarships",
+        )
+        self.assertEqual(
+            clean_scholarship_name("USEFP - Fulbright Degree", "https://www.usefp.org/scholarships/fulbright-degree.cfm"),
+            "Fulbright Scholarship (USEFP)",
+        )
+        self.assertEqual(
+            clean_scholarship_name("Commonwealth Master’s Scholarships", "https://cscuk.fcdo.gov.uk/scholarships/commonwealth-masters-scholarships/"),
+            "Commonwealth Scholarships",
+        )
+        self.assertEqual(
+            clean_scholarship_name("Erasmus Mundus Joint Masters (students) - Erasmus+", "https://erasmus-plus.ec.europa.eu/opportunities/opportunities-for-individuals/students/erasmus-mundus-joint-masters"),
+            "Erasmus Mundus Joint Masters",
+        )
 
 
 class TestPakistanPrograms(unittest.TestCase):
-    def test_pakistan_scholarships_contains_all_six_programs(self) -> None:
-        programs = get_pakistan_scholarships(today=date(2026, 11, 25))
+    def test_pakistan_scholarships_extracted_from_fetched_pages_only(self) -> None:
+        ref = date(2026, 12, 17)
+        fake_pages = [
+            {
+                "url": url,
+                "title": f"Official Page {idx}",
+                "h1": f"Official Programme {idx}",
+                "text": "Open to Pakistani citizens.",
+                "last_verified": ref.isoformat(),
+            }
+            for idx, url in enumerate(PAKISTAN_PORTAL_URLS, start=1)
+        ]
+        llm_cards = [
+            {
+                "name": name,
+                "provider": provider,
+                "country": country,
+                "degree_levels": "MS / PhD",
+                "funding_type": "Fully Funded",
+                "eligibility": "Pakistani citizens.",
+                "required_documents": ["See the official page for details"],
+                "deadline": UNCONFIRMED_DEADLINE_TEXT,
+                "deadline_iso": None,
+                "last_verified": ref.isoformat(),
+                "official_url": url,
+            }
+            for name, provider, country, url in zip(
+                (
+                    "HEC Scholarships",
+                    "Fulbright Scholarship",
+                    "Chevening Scholarships",
+                    "DAAD Scholarships",
+                    "Commonwealth Scholarships",
+                    "Erasmus Mundus Joint Masters",
+                ),
+                ("HEC", "USEFP", "FCDO", "DAAD", "CSC", "Erasmus+"),
+                ("Pakistan", "United States", "United Kingdom", "Germany", "United Kingdom", "Europe"),
+                PAKISTAN_PORTAL_URLS,
+            )
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_file = Path(tmpdir) / "pk_cache.json"
+            with (
+                patch("pakistan_scholarships.fetch_pages_batch", return_value=fake_pages),
+                patch("pakistan_scholarships._extract_cards_from_pages") as mock_extract,
+            ):
+                mock_extract.side_effect = [
+                    [normalize_scholarship(c, today=ref) for c in llm_cards[:3]],
+                    [normalize_scholarship(c, today=ref) for c in llm_cards[3:]],
+                ]
+                programs = get_pakistan_scholarships(today=ref, cache_path=cache_file)
+
         self.assertEqual(len(programs), 6)
         joined_names = " | ".join(p["name"] for p in programs)
         for keyword in ("HEC", "Fulbright", "Chevening", "DAAD", "Commonwealth", "Erasmus Mundus"):
@@ -155,8 +251,15 @@ class TestPakistanPrograms(unittest.TestCase):
         for p in programs:
             self.assertTrue(p["official_url"].startswith("https://"))
             self.assertNotIn("~", p["deadline"])
-            self.assertEqual(p["last_verified"], "2026-11-25")
+            self.assertEqual(p["last_verified"], ref.isoformat())
             self.assertEqual(p["verification_note"], VERIFICATION_NOTE)
+
+    def test_pakistan_scholarships_raises_when_official_pages_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_file = Path(tmpdir) / "pk_cache.json"
+            with patch("pakistan_scholarships.fetch_pages_batch", return_value=[]):
+                with self.assertRaises(RuntimeError):
+                    get_pakistan_scholarships(cache_path=cache_file, use_cache=False)
 
 
 class TestBroadeningAndOfficialLinks(unittest.TestCase):
@@ -173,7 +276,7 @@ class TestBroadeningAndOfficialLinks(unittest.TestCase):
     def test_three_tier_broadening_succeeds_on_third_attempt(self) -> None:
         seen_queries: list[tuple[str, str, bool]] = []
 
-        def fake_single(params, *, allow_any_field=False, force_fallback=False):
+        def fake_single(params, *, allow_any_field=False, force_fallback=False, progress_callback=None):
             seen_queries.append((params.field_of_study, params.university, allow_any_field))
             if len(seen_queries) < 4:
                 return {
@@ -213,7 +316,7 @@ class TestBroadeningAndOfficialLinks(unittest.TestCase):
             )
 
         self.assertEqual(len(seen_queries), 4)
-        self.assertEqual(seen_queries[0], ("Computer", "METU", False))
+        self.assertEqual(seen_queries[0], ("Computer Science", "METU", False))
         self.assertEqual(seen_queries[1], ("Computer Science OR Engineering", "METU", False))
         self.assertEqual(seen_queries[2], ("Computer Science OR Engineering", "", False))
         self.assertEqual(seen_queries[3], ("All Academic Fields", "", True))
@@ -229,7 +332,7 @@ class TestBroadeningAndOfficialLinks(unittest.TestCase):
     def test_no_results_only_after_all_three_broadening_attempts(self) -> None:
         calls = 0
 
-        def always_empty(params, *, allow_any_field=False, force_fallback=False):
+        def always_empty(params, *, allow_any_field=False, force_fallback=False, progress_callback=None):
             nonlocal calls
             calls += 1
             return {
@@ -255,6 +358,71 @@ class TestBroadeningAndOfficialLinks(unittest.TestCase):
         self.assertTrue(res["broadened"])
         self.assertTrue(res["no_results_after_broadening"])
         self.assertEqual(res["scholarships"], [])
+
+    def test_progress_callback_emits_real_search_stages(self) -> None:
+        stages: list[tuple[str, str]] = []
+        fake_hits = [
+            {
+                "title": "Bristol Think Big",
+                "link": "https://www.bristol.ac.uk/international/fees-finance/scholarships/",
+                "snippet": "UK scholarship",
+            }
+        ]
+        fake_pages = [
+            {
+                "url": "https://www.bristol.ac.uk/international/fees-finance/scholarships/",
+                "title": "Think Big Postgraduate Scholarship",
+                "h1": "Think Big Postgraduate Scholarship",
+                "text": "Pakistani students eligible for Master's Computer Science.",
+                "last_verified": "2026-12-17",
+            }
+        ]
+        fake_llm = json.dumps(
+            {
+                "scholarships": [
+                    {
+                        "name": "Think Big Postgraduate Scholarship",
+                        "provider": "University of Bristol",
+                        "country": "United Kingdom",
+                        "funding_type": "Partial",
+                        "eligible_for_pakistan": True,
+                        "eligibility": "Pakistani MS CS applicants.",
+                        "required_documents": ["See the official page for details"],
+                        "deadline": UNCONFIRMED_DEADLINE_TEXT,
+                        "deadline_iso": None,
+                        "official_url": "https://www.bristol.ac.uk/international/fees-finance/scholarships/",
+                    }
+                ]
+            }
+        )
+
+        with (
+            patch("search_agent._gather_web_results", return_value=fake_hits),
+            patch("search_agent.fetch_pages_batch", return_value=fake_pages),
+            patch("search_agent.generate_completion") as mock_llm,
+        ):
+            mock_llm.return_value = type(
+                "LLMRes",
+                (),
+                {
+                    "content": fake_llm,
+                    "provider": "groq",
+                    "model": "openai/gpt-oss-20b",
+                    "fallback_used": False,
+                    "fallback_reason": None,
+                },
+            )()
+            res = find_scholarships(
+                ScholarshipSearchQuery(
+                    degree_level="MS",
+                    field_of_study="Computer Science",
+                    target_country="United Kingdom",
+                ),
+                progress_callback=lambda stage, msg: stages.append((stage, msg)),
+            )
+
+        self.assertEqual(len(res["scholarships"]), 1)
+        self.assertEqual([s for s, _ in stages], ["searching", "fetching", "extracting"])
 
     def test_null_deadline_cards_preserved_while_past_deadline_removed(self) -> None:
         fake_llm_payload = json.dumps(
@@ -286,8 +454,26 @@ class TestBroadeningAndOfficialLinks(unittest.TestCase):
             }
         )
 
+        fetched_pages = [
+            {
+                "url": "https://www.chevening.org/scholarship/pakistan/",
+                "title": "UK Open Scholarship (Unconfirmed Cycle)",
+                "h1": "UK Open Scholarship (Unconfirmed Cycle)",
+                "text": "Open to Pakistani Master's students in Computer Science.",
+                "last_verified": "2026-11-26",
+            },
+            {
+                "url": "https://www.gov.uk/",
+                "title": "Expired UK Award",
+                "h1": "Expired UK Award",
+                "text": "Expired award.",
+                "last_verified": "2026-11-26",
+            },
+        ]
+
         with (
-            patch("search_agent._gather_web_results", return_value=[{"title": "UK", "link": "https://www.chevening.org/", "snippet": "UK scholarship"}]),
+            patch("search_agent._gather_web_results", return_value=[{"title": "UK", "link": "https://www.chevening.org/scholarship/pakistan/", "snippet": ""}]),
+            patch("search_agent.fetch_pages_batch", return_value=fetched_pages),
             patch("search_agent.generate_completion") as mock_llm,
         ):
             mock_llm.return_value = type(
@@ -337,12 +523,104 @@ class TestBroadeningAndOfficialLinks(unittest.TestCase):
                     target_country="United Kingdom",
                 )
             )
-            self.assertEqual(len(queries), 2)
+            self.assertIn(len(queries), (3, 4))
             for q in queries:
                 self.assertIn(expected_phrase, q)
                 self.assertIn("scholarship", q.lower())
-                self.assertIn("international students", q.lower())
                 self.assertNotIn(" MS ", f" {q} ")
+            self.assertIn("pakistani students", queries[0].lower())
+            self.assertIn("fully funded", queries[1].lower())
+            self.assertIn("international", queries[1].lower())
+            self.assertTrue(any("site:" in q.lower() for q in queries))
+
+            queries_with_uni = build_search_queries(
+                ScholarshipSearchQuery(
+                    degree_level=degree_code,
+                    field_of_study="Computer Science",
+                    target_country="Germany",
+                    university="TU Munich",
+                )
+            )
+            self.assertEqual(len(queries_with_uni), 4)
+            self.assertIn("TU Munich", queries_with_uni[3])
+
+    def test_serper_primary_24h_cache_and_http_429_ddgs_fallback(self) -> None:
+        self.assertEqual(country_to_gl("United Kingdom"), "uk")
+        self.assertEqual(country_to_gl("Germany"), "de")
+        self.assertEqual(country_to_gl("Turkey"), "tr")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_file = Path(tmpdir) / "search_cache.json"
+            sample_hits = [
+                {
+                    "title": "University of Bristol Think Big",
+                    "link": "https://www.bristol.ac.uk/international/fees-finance/scholarships/",
+                    "snippet": "Official UK scholarship",
+                }
+            ]
+
+            with patch("search_agent._fetch_serper_results", return_value=sample_hits) as mock_serper:
+                meta1: dict = {}
+                res1 = fetch_web_results(
+                    "Master's degree Computer Science scholarship Pakistani students",
+                    gl="uk",
+                    meta=meta1,
+                    cache_path=cache_file,
+                )
+                self.assertEqual(res1, sample_hits)
+                self.assertEqual(mock_serper.call_count, 1)
+                self.assertEqual(meta1["search_provider"], "serper")
+                self.assertFalse(meta1["cache_hit"])
+
+                # Second call within 24 hours must hit cache without calling Serper.
+                meta2: dict = {}
+                res2 = fetch_web_results(
+                    "Master's degree Computer Science scholarship Pakistani students",
+                    gl="uk",
+                    meta=meta2,
+                    cache_path=cache_file,
+                )
+                self.assertEqual(res2, sample_hits)
+                self.assertEqual(mock_serper.call_count, 1)
+                self.assertTrue(meta2["cache_hit"])
+
+            # Verify 24-hour TTL expiration removes stale entry.
+            key = _make_cache_key("expired query", "uk")
+            _save_cached_results(key, sample_hits, cache_path=cache_file, now=1000.0)
+            self.assertIsNotNone(
+                _load_cached_results(key, cache_path=cache_file, now=1000.0 + 3600)
+            )
+            self.assertIsNone(
+                _load_cached_results(key, cache_path=cache_file, now=1000.0 + 24 * 3600 + 1)
+            )
+
+            # HTTP 429 from Serper gives clean warning and falls back to DDGS.
+            ddgs_hits = [
+                {
+                    "title": "Chevening",
+                    "link": "https://www.chevening.org/scholarship/pakistan/",
+                    "snippet": "Official Chevening",
+                }
+            ]
+            with (
+                patch(
+                    "search_agent._fetch_serper_results",
+                    side_effect=SerperQuotaExceededError("HTTP 429", status_code=429),
+                ),
+                patch("search_agent._fetch_ddgs_results", return_value=ddgs_hits) as mock_ddgs,
+            ):
+                meta429: dict = {}
+                res429 = fetch_web_results(
+                    "Master's degree AI scholarship Pakistani students",
+                    gl="uk",
+                    meta=meta429,
+                    cache_path=cache_file,
+                )
+            self.assertEqual(res429, ddgs_hits)
+            self.assertEqual(mock_ddgs.call_count, 1)
+            self.assertTrue(meta429["serper_quota_exceeded"])
+            self.assertIn("429", meta429["search_warning"])
+            self.assertEqual(meta429["search_provider"], "ddgs")
 
     def test_official_url_filter_blocks_blogs_aggregators_and_news(self) -> None:
         official_urls = [
@@ -374,9 +652,10 @@ class TestBroadeningAndOfficialLinks(unittest.TestCase):
             self.assertFalse(is_official_scholarship_url(url), f"Expected blocked: {url}")
 
     def test_non_official_cards_filtered_and_empty_official_message_shown(self) -> None:
+        bristol_url = "https://www.bristol.ac.uk/international/fees-finance/scholarships/"
         mixed_hits = [
             {"title": "Blog", "link": "https://studytribune.com/uk-scholarships/", "snippet": "blog"},
-            {"title": "Official Bristol", "link": "https://www.bristol.ac.uk/scholarships/", "snippet": "Bristol"},
+            {"title": "Official Bristol", "link": bristol_url, "snippet": "Bristol"},
         ]
         with patch("search_agent.fetch_web_results", return_value=mixed_hits):
             gathered = _gather_web_results(
@@ -387,9 +666,19 @@ class TestBroadeningAndOfficialLinks(unittest.TestCase):
                 )
             )
         self.assertEqual(len(gathered), 1)
-        self.assertEqual(gathered[0]["link"], "https://www.bristol.ac.uk/scholarships/")
+        self.assertEqual(gathered[0]["link"], bristol_url)
 
-        # If LLM returns a mix of blog + official cards, only official card survives.
+        fetched_bristol = [
+            {
+                "url": bristol_url,
+                "title": "Think Big Postgraduate Scholarship",
+                "h1": "Think Big Postgraduate Scholarship",
+                "text": "Eligible for Pakistani international postgraduate students.",
+                "last_verified": "2026-11-26",
+            }
+        ]
+
+        # If LLM returns a mix of blog + official cards, only fetched official card survives.
         mixed_llm = json.dumps(
             {
                 "scholarships": [
@@ -398,6 +687,7 @@ class TestBroadeningAndOfficialLinks(unittest.TestCase):
                         "provider": "Blog",
                         "country": "UK",
                         "funding_type": "Partial",
+                        "eligible_for_pakistan": True,
                         "eligibility": "MS",
                         "required_documents": ["CV"],
                         "deadline": None,
@@ -409,17 +699,19 @@ class TestBroadeningAndOfficialLinks(unittest.TestCase):
                         "provider": "University of Bristol",
                         "country": "United Kingdom",
                         "funding_type": "Partial",
+                        "eligible_for_pakistan": True,
                         "eligibility": "Pakistani MS CS applicants",
-                        "required_documents": ["Offer Letter", "SOP"],
+                        "required_documents": [],
                         "deadline": None,
                         "deadline_iso": None,
-                        "official_url": "https://www.bristol.ac.uk/international/fees-finance/scholarships/",
+                        "official_url": bristol_url,
                     },
                 ]
             }
         )
         with (
             patch("search_agent.fetch_web_results", return_value=mixed_hits),
+            patch("search_agent.fetch_pages_batch", return_value=fetched_bristol),
             patch("search_agent.generate_completion") as mock_llm,
         ):
             mock_llm.return_value = type(
@@ -441,7 +733,10 @@ class TestBroadeningAndOfficialLinks(unittest.TestCase):
                 )
             )
         self.assertEqual(len(res["scholarships"]), 1)
-        self.assertEqual(res["scholarships"][0]["name"], "Think Big Postgraduate Scholarship")
+        card = res["scholarships"][0]
+        self.assertEqual(card["name"], "Think Big Postgraduate Scholarship")
+        self.assertEqual(card["last_verified"], "2026-11-26")
+        self.assertEqual(card["required_documents"], [MISSING_INFO_TEXT])
 
         # When only blogs exist (0 official sources), returns verified-empty message.
         only_blogs = [{"title": "Blog", "link": "https://studytribune.com/uk", "snippet": "blog"}]
@@ -457,6 +752,57 @@ class TestBroadeningAndOfficialLinks(unittest.TestCase):
         self.assertEqual(empty_res["scholarships"], [])
         self.assertEqual(empty_res["no_results_message"], NO_VERIFIED_OFFICIAL_RESULTS_MSG)
 
+    def test_unfetchable_pages_dropped_and_non_pakistan_region_excluded(self) -> None:
+        # Unfetchable URL returns None and is excluded from batch results.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            page_cache = Path(tmpdir) / "page_cache.json"
+            with (
+                patch("search_agent._fetch_page_direct", return_value=None),
+                patch("search_agent._fetch_page_serper_scrape", return_value=None),
+            ):
+                dropped = fetch_page_content(
+                    "https://www.ox.ac.uk/broken",
+                    page_cache_path=page_cache,
+                )
+            self.assertIsNone(dropped)
+
+            with (
+                patch(
+                    "search_agent._fetch_page_direct",
+                    side_effect=[
+                        ("Valid Page", "Valid Page", "x " * 120),
+                        None,
+                    ],
+                ),
+                patch("search_agent._fetch_page_serper_scrape", return_value=None),
+            ):
+                batch = fetch_pages_batch(
+                    ["https://www.ox.ac.uk/valid", "https://www.ox.ac.uk/broken"],
+                    page_cache_path=page_cache,
+                )
+            self.assertEqual(len(batch), 1)
+            self.assertEqual(batch[0]["url"], "https://www.ox.ac.uk/valid")
+
+        # Nationality exclusion drops Africa-only / non-Pakistan scholarships.
+        africa_item = {
+            "name": "Mastercard Foundation Scholars Program",
+            "eligible_for_pakistan": True,
+            "eligibility": "Open to Sub-Saharan Africa citizens only.",
+        }
+        self.assertTrue(_is_pakistan_excluded(africa_item, "Applications open for African citizens."))
+        self.assertTrue(
+            _is_pakistan_excluded(
+                {"name": "Some Award", "eligible_for_pakistan": False, "eligibility": "EU only"},
+                "EU nationals only.",
+            )
+        )
+        self.assertFalse(
+            _is_pakistan_excluded(
+                {"name": "Chevening", "eligible_for_pakistan": True, "eligibility": "Pakistani citizens"},
+                "Open to citizens of Chevening-eligible countries including Pakistan.",
+            )
+        )
+
 
 class TestFrontendAndServer(unittest.TestCase):
     def test_extract_json_handles_fences(self) -> None:
@@ -466,20 +812,67 @@ class TestFrontendAndServer(unittest.TestCase):
         self.assertEqual(items[0]["name"], "DAAD")
 
     def test_ui_tokens_filter_and_warnings_present(self) -> None:
+        motion_ref = (BASE_DIR / "motion-reference.md").read_text(encoding="utf-8")
+        self.assertTrue(
+            motion_ref.startswith("REFERENCE ONLY. Never copy assets, text or brand from this file.")
+        )
+
         css = (BASE_DIR / "static" / "styles.css").read_text(encoding="utf-8")
         for hex_code in ("#0F5132", "#D97706", "#FAFBF9", "#111827", "#15803D", "#B45309", "#B91C1C", "#FEE2E2"):
             self.assertIn(hex_code, css)
+        self.assertIn("prefers-reduced-motion", css)
+        self.assertNotIn("hero-tilt-card", css)
+        self.assertNotIn("hero-split", css)
+        self.assertIn("scroll-reveal", css)
+        self.assertIn("badge-closing-soon", css)
+        self.assertIn("search-progress", css)
+        self.assertIn("max-width: 900px", css)
+        self.assertIn("skeleton-card", css)
 
         html = (BASE_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("Inter", html)
+        self.assertIn("Plus+Jakarta+Sans", html)
+        self.assertIn("Plus Jakarta Sans", css)
+        self.assertNotIn("hero-split", html)
+        self.assertNotIn("hero-right-empty", html)
+        self.assertNotIn("live-programmes-block", html)
+        self.assertNotIn("hero-pakistan-cards", html)
+        self.assertIn("search-progress", html)
+        self.assertIn("pakistan-grid", html)
+        self.assertIn('href="/static/logo.svg"', html)
+        self.assertIn('src="/static/logo.svg"', html)
+        self.assertIn("Scholarship Finder AI", html)
+        self.assertIn("For Pakistani Students", html)
+        self.assertNotIn("brand-mark", html)
+        self.assertTrue((BASE_DIR / "static" / "logo.svg").exists())
         self.assertIn('id="deadline-filter"', html)
+        self.assertIn('id="search-warning-banner"', html)
         self.assertIn("Deadline within:", html)
         for val in ('value="7"', 'value="30"', 'value="90"', 'value="all"'):
             self.assertIn(val, html)
 
         js = (BASE_DIR / "static" / "app.js").read_text(encoding="utf-8")
         self.assertIn("Closing Soon", js)
+        self.assertIn("Could not load programmes", js)
+        self.assertIn("/api/search/stream", js)
+        self.assertIn("attachCardTilt", js)
+        self.assertNotIn("renderHeroCard", js)
         self.assertIn("Details may be outdated, please re-verify", js)
         self.assertIn("Last ${item.days_remaining}", js)
+        self.assertIn("searchWarningBanner", js)
+
+        # Ensure zero reference leftovers in project code
+        for path in (
+            BASE_DIR / "app.py",
+            BASE_DIR / "search_agent.py",
+            BASE_DIR / "pakistan_scholarships.py",
+            BASE_DIR / "static" / "index.html",
+            BASE_DIR / "static" / "styles.css",
+            BASE_DIR / "static" / "app.js",
+        ):
+            text = path.read_text(encoding="utf-8").lower()
+            for banned in ("cloudfront.net", "higgs.ai", "flowmead", "webgl"):
+                self.assertNotIn(banned, text, f"Leftover '{banned}' found in {path.name}")
 
     def test_live_http_endpoints(self) -> None:
         port = "8014"
@@ -490,16 +883,40 @@ class TestFrontendAndServer(unittest.TestCase):
             stderr=subprocess.PIPE,
         )
         try:
-            time.sleep(2.5)
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10) as home:
-                self.assertEqual(home.status, 200)
-                self.assertIn("Scholarship Finder AI", home.read().decode("utf-8"))
+            home_html = ""
+            deadline = time.time() + 12.0
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as home:
+                        self.assertEqual(home.status, 200)
+                        home_html = home.read().decode("utf-8")
+                    break
+                except urllib.error.URLError:
+                    time.sleep(0.4)
+            self.assertIn("Scholarship Finder AI", home_html)
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/static/logo.svg", timeout=10) as logo_resp:
+                self.assertEqual(logo_resp.status, 200)
+                self.assertIn("<svg", logo_resp.read().decode("utf-8"))
 
             with urllib.request.urlopen(
-                f"http://127.0.0.1:{port}/api/pakistan-scholarships", timeout=10
+                f"http://127.0.0.1:{port}/api/pakistan-scholarships", timeout=45
             ) as pk_resp:
                 pk = json.loads(pk_resp.read())
             self.assertEqual(pk["count"], 6)
+            expected_six = {
+                "HEC Scholarships",
+                "Fulbright Scholarship (USEFP)",
+                "Chevening Scholarship",
+                "DAAD Scholarships",
+                "Commonwealth Scholarships",
+                "Erasmus Mundus Joint Masters",
+            }
+            actual_names = {item["name"] for item in pk["scholarships"]}
+            self.assertEqual(actual_names, expected_six)
+            for item in pk["scholarships"]:
+                self.assertTrue(item["official_url"].startswith("https://"))
+                self.assertTrue(item["last_verified"])
 
             bad_req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/search",

@@ -50,6 +50,14 @@ def get_openrouter_api_key(required: bool = False) -> str:
     return api_key
 
 
+def get_serper_api_key(required: bool = False) -> str:
+    """Return SERPER_API_KEY loaded from .env or environment."""
+    api_key = get_env_value("SERPER_API_KEY")
+    if required and not api_key:
+        raise RuntimeError("SERPER_API_KEY is missing. Please set it in .env.")
+    return api_key
+
+
 def get_groq_model() -> str:
     """Return configured Groq model or the verified default."""
     return get_env_value("GROQ_MODEL", DEFAULT_GROQ_MODEL) or DEFAULT_GROQ_MODEL

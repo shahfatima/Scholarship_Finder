@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import queue
+import threading
 from pathlib import Path
-from typing import Literal
+from typing import Iterator, Literal
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
+from config import get_groq_api_key, get_openrouter_api_key, get_serper_api_key
 from pakistan_scholarships import get_pakistan_scholarships
 from search_agent import ScholarshipSearchQuery, find_scholarships
 
@@ -46,6 +50,31 @@ class SearchRequest(BaseModel):
         return str(value or "").strip()
 
 
+def _format_search_response(payload: SearchRequest, result: dict) -> dict[str, object]:
+    """Build standard API response payload from find_scholarships output."""
+    return {
+        "query": payload.model_dump(),
+        "count": len(result["scholarships"]),
+        "provider": result["provider"],
+        "model": result["model"],
+        "fallback_used": result["fallback_used"],
+        "search_sources_count": result["search_sources_count"],
+        "search_provider": result.get("search_provider", "serper"),
+        "search_warning": result.get("search_warning", ""),
+        "serper_quota_exceeded": bool(result.get("serper_quota_exceeded")),
+        "serper_credits_used": int(result.get("serper_credits_used", 0)),
+        "cache_hits": int(result.get("cache_hits", 0)),
+        "broadened": result["broadened"],
+        "broadened_steps": result["broadened_steps"],
+        "broadened_summary": result["broadened_summary"],
+        "official_country_program": result["official_country_program"],
+        "url_trace": result.get("url_trace", []),
+        "no_results_after_broadening": result["no_results_after_broadening"],
+        "no_results_message": result["no_results_message"],
+        "scholarships": result["scholarships"],
+    }
+
+
 @app.get("/", include_in_schema=False)
 def serve_home() -> FileResponse:
     """Serve the main Scholarship Finder AI web interface."""
@@ -56,15 +85,31 @@ def serve_home() -> FileResponse:
 
 
 @app.get("/api/health")
-def health_check() -> dict[str, str]:
-    """Return service health status."""
-    return {"status": "ok"}
+def health_check() -> dict[str, bool]:
+    """Return service and key readiness strictly as booleans (never expose secrets)."""
+    or_key = get_openrouter_api_key(required=False)
+    or_configured = bool(or_key) and not or_key.lower().startswith("your_") and "placeholder" not in or_key.lower()
+    return {
+        "ok": True,
+        "groq_configured": bool(get_groq_api_key(required=False)),
+        "openrouter_configured": or_configured,
+        "serper_configured": bool(get_serper_api_key(required=False)),
+        "ddgs_fallback_available": True,
+    }
 
 
 @app.get("/api/pakistan-scholarships")
 def pakistan_scholarships_endpoint() -> dict[str, object]:
-    """Return curated Pakistan-specific scholarships sorted by deadline."""
-    programs = get_pakistan_scholarships()
+    """Return live official Pakistan-specific scholarships sorted by deadline."""
+    try:
+        programs = get_pakistan_scholarships()
+    except Exception as exc:
+        logger.exception("Failed to load Pakistan scholarships from official pages")
+        raise HTTPException(
+            status_code=502,
+            detail="Could not load programmes",
+        ) from exc
+
     return {
         "count": len(programs),
         "scholarships": programs,
@@ -73,7 +118,7 @@ def pakistan_scholarships_endpoint() -> dict[str, object]:
 
 @app.post("/api/search")
 def search_scholarships_endpoint(payload: SearchRequest) -> dict[str, object]:
-    """Search the web for matching scholarships and return deadline-sorted cards."""
+    """Search official pages for matching scholarships and return deadline-sorted cards."""
     query = ScholarshipSearchQuery(
         degree_level=payload.degree_level,
         field_of_study=payload.field_of_study,
@@ -91,18 +136,50 @@ def search_scholarships_endpoint(payload: SearchRequest) -> dict[str, object]:
             detail=f"Unable to complete scholarship search right now: {exc}",
         ) from exc
 
-    return {
-        "query": payload.model_dump(),
-        "count": len(result["scholarships"]),
-        "provider": result["provider"],
-        "model": result["model"],
-        "fallback_used": result["fallback_used"],
-        "search_sources_count": result["search_sources_count"],
-        "broadened": result["broadened"],
-        "broadened_steps": result["broadened_steps"],
-        "broadened_summary": result["broadened_summary"],
-        "official_country_program": result["official_country_program"],
-        "no_results_after_broadening": result["no_results_after_broadening"],
-        "no_results_message": result["no_results_message"],
-        "scholarships": result["scholarships"],
-    }
+    return _format_search_response(payload, result)
+
+
+@app.post("/api/search/stream")
+def search_scholarships_stream_endpoint(payload: SearchRequest) -> StreamingResponse:
+    """Stream real backend search stages as NDJSON followed by the final search result."""
+    query = ScholarshipSearchQuery(
+        degree_level=payload.degree_level,
+        field_of_study=payload.field_of_study,
+        target_country=payload.target_country,
+        university=payload.university,
+        cgpa=payload.cgpa,
+        ielts_score=payload.ielts_score,
+    )
+
+    events_queue: queue.Queue[dict[str, object] | None] = queue.Queue()
+
+    def on_progress(stage: str, message: str) -> None:
+        events_queue.put({"type": "progress", "stage": stage, "message": message})
+
+    def worker() -> None:
+        try:
+            result = find_scholarships(query, progress_callback=on_progress)
+            events_queue.put(
+                {"type": "result", "data": _format_search_response(payload, result)}
+            )
+        except Exception as exc:
+            logger.exception("Streaming scholarship search failed for %s", payload.model_dump())
+            events_queue.put(
+                {
+                    "type": "error",
+                    "detail": f"Unable to complete scholarship search right now: {exc}",
+                }
+            )
+        finally:
+            events_queue.put(None)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    def event_stream() -> Iterator[str]:
+        while True:
+            item = events_queue.get()
+            if item is None:
+                break
+            yield json.dumps(item) + "\n"
+
+    return StreamingResponse(event_stream(), media_type="application/x-ndjson")

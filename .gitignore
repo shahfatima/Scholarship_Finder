@@ -11,8 +11,13 @@ __pycache__/
 venv/
 .pytest_cache/
 
+# Cache
+.cache/
+
 # OS / Editor
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+motion-reference.md
+.cache/

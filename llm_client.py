@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -176,6 +178,35 @@ def generate_completion(
             fallback_reason=fallback_reason,
         )
     except LLMProviderError as exc:
+        openrouter_err = str(exc)
+        # If OpenRouter returned empty/throttled content and Groq failed only with a short TPM cooldown,
+        # wait once and retry Groq so consecutive searches do not fail unnecessarily.
+        retry_match = re.search(
+            r"Please try again in\s+(\d+(?:\.\d+)?)s",
+            fallback_reason or "",
+            flags=re.I,
+        )
+        if not force_fallback and retry_match:
+            wait_seconds = min(float(retry_match.group(1)) + 0.5, 16.0)
+            if wait_seconds > 0:
+                time.sleep(wait_seconds)
+                try:
+                    text = _call_chat_completion(
+                        groq_spec,
+                        messages,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        timeout=timeout,
+                    )
+                    return LLMResult(
+                        content=text,
+                        provider="groq",
+                        model=groq_spec.model,
+                        fallback_used=False,
+                    )
+                except LLMProviderError as retry_exc:
+                    fallback_reason = str(retry_exc)
+
         raise RuntimeError(
-            f"All LLM providers failed. Groq error: [{fallback_reason}] | OpenRouter error: [{exc}]"
+            f"All LLM providers failed. Groq error: [{fallback_reason}] | OpenRouter error: [{openrouter_err}]"
         ) from exc
