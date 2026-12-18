@@ -9,7 +9,17 @@ BASE_DIR = Path(__file__).resolve().parent
 ENV_PATH = BASE_DIR / ".env"
 
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
-DEFAULT_OPENROUTER_MODEL = "openrouter/free"
+DEFAULT_GROQ_MODELS: tuple[str, ...] = (
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
+    "llama-3.1-8b-instant",
+)
+DEFAULT_OPENROUTER_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
+DEFAULT_OPENROUTER_MODELS: tuple[str, ...] = (
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "nvidia/nemotron-3.5-lightning:free",
+    "google/gemma-4-31b-it:free",
+)
 
 
 def load_env(env_path: Path = ENV_PATH) -> None:
@@ -58,11 +68,42 @@ def get_serper_api_key(required: bool = False) -> str:
     return api_key
 
 
+def _dedupe_models(models: list[str]) -> list[str]:
+    """Preserve order while removing blanks and duplicates."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in models:
+        cleaned = item.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            ordered.append(cleaned)
+    return ordered
+
+
 def get_groq_model() -> str:
-    """Return configured Groq model or the verified default."""
+    """Return configured primary Groq model or the verified default."""
     return get_env_value("GROQ_MODEL", DEFAULT_GROQ_MODEL) or DEFAULT_GROQ_MODEL
 
 
+def get_groq_models() -> list[str]:
+    """Return the ordered Groq fallback chain starting with primary model."""
+    env_list = get_env_value("GROQ_MODELS")
+    if env_list:
+        return _dedupe_models(env_list.split(",") + list(DEFAULT_GROQ_MODELS))
+    return _dedupe_models([get_groq_model(), *DEFAULT_GROQ_MODELS])
+
+
 def get_openrouter_model() -> str:
-    """Return configured OpenRouter model or the default."""
-    return get_env_value("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL) or DEFAULT_OPENROUTER_MODEL
+    """Return configured primary OpenRouter free model or the verified default."""
+    val = get_env_value("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL)
+    if not val or val == "openrouter/free":
+        return DEFAULT_OPENROUTER_MODEL
+    return val
+
+
+def get_openrouter_models() -> list[str]:
+    """Return the ordered OpenRouter :free fallback chain."""
+    env_list = get_env_value("OPENROUTER_MODELS")
+    if env_list:
+        return _dedupe_models(env_list.split(",") + list(DEFAULT_OPENROUTER_MODELS))
+    return _dedupe_models([get_openrouter_model(), *DEFAULT_OPENROUTER_MODELS])

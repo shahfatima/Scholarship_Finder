@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from config import get_groq_api_key, get_openrouter_api_key, get_serper_api_key
+from llm_client import AllLLMProvidersFailedError
 from pakistan_scholarships import get_pakistan_scholarships
 from search_agent import ScholarshipSearchQuery, find_scholarships
 
@@ -69,6 +70,8 @@ def _format_search_response(payload: SearchRequest, result: dict) -> dict[str, o
         "broadened_summary": result["broadened_summary"],
         "official_country_program": result["official_country_program"],
         "url_trace": result.get("url_trace", []),
+        "retry_after": result.get("retry_after"),
+        "ai_limit_reached": bool(result.get("ai_limit_reached")),
         "no_results_after_broadening": result["no_results_after_broadening"],
         "no_results_message": result["no_results_message"],
         "scholarships": result["scholarships"],
@@ -129,6 +132,13 @@ def search_scholarships_endpoint(payload: SearchRequest) -> dict[str, object]:
     )
     try:
         result = find_scholarships(query)
+    except AllLLMProvidersFailedError as exc:
+        logger.warning("All LLM providers failed for %s: %s", payload.model_dump(), exc.user_message)
+        raise HTTPException(
+            status_code=429,
+            detail=exc.user_message,
+            headers={"Retry-After": exc.retry_after} if exc.retry_after else None,
+        ) from exc
     except Exception as exc:
         logger.exception("Scholarship search failed for %s", payload.model_dump())
         raise HTTPException(
@@ -161,6 +171,15 @@ def search_scholarships_stream_endpoint(payload: SearchRequest) -> StreamingResp
             result = find_scholarships(query, progress_callback=on_progress)
             events_queue.put(
                 {"type": "result", "data": _format_search_response(payload, result)}
+            )
+        except AllLLMProvidersFailedError as exc:
+            logger.warning("Streaming search AI limit reached for %s: %s", payload.model_dump(), exc.user_message)
+            events_queue.put(
+                {
+                    "type": "error",
+                    "detail": exc.user_message,
+                    "retry_after": exc.retry_after,
+                }
             )
         except Exception as exc:
             logger.exception("Streaming scholarship search failed for %s", payload.model_dump())

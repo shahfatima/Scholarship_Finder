@@ -11,7 +11,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from app import app
-from llm_client import LLMResult
+from llm_client import AllLLMProvidersFailedError, DAILY_LIMIT_USER_MSG, LLMResult
 from scholarship_schema import (
     MISSING_INFO_TEXT,
     UNCONFIRMED_DEADLINE_TEXT,
@@ -652,6 +652,125 @@ class TestSearchRelevanceAndHonesty(unittest.TestCase):
         self.assertTrue(all(15 <= t <= 20 for t in captured_timeouts))
         self.assertTrue(any("Chrome/" in h.get("User-agent", "") for h in captured_headers))
         self.assertTrue(any("hec.gov.pk" in msg and "timed out" in msg for msg in log_ctx.output))
+
+    def test_query_cache_skips_repeat_llm_and_returns_stale_cache_on_daily_limit(self) -> None:
+        fake_pages = [
+            {
+                "url": f"https://www2.daad.de/deutschland/stipendium/datenbank/en/21148-scholarship-database/?detail=5774213{i}",
+                "title": f"DAAD Computer Science Grant {i}",
+                "h1": f"DAAD Computer Science Grant {i}",
+                "text": "Master's degree scholarships for Pakistani and developing-country Computer Science students.",
+                "last_verified": "2026-12-18",
+            }
+            for i in range(6)
+        ]
+        fake_hits = [{"title": p["title"], "link": p["url"], "snippet": ""} for p in fake_pages]
+        batch_payloads = [
+            LLMResult(
+                content=json.dumps(
+                    {
+                        "scholarships": [
+                            {
+                                "name": p["title"],
+                                "provider": "DAAD",
+                                "country": "Germany",
+                                "funding_type": "Fully Funded",
+                                "eligible_for_pakistan": True,
+                                "eligibility": "Pakistani CS graduates.",
+                                "required_documents": ["CV"],
+                                "deadline": UNCONFIRMED_DEADLINE_TEXT,
+                                "deadline_iso": None,
+                                "official_url": p["url"],
+                            }
+                            for p in fake_pages[:3]
+                        ]
+                    }
+                ),
+                provider="groq",
+                model="openai/gpt-oss-20b",
+                fallback_used=False,
+            ),
+            LLMResult(
+                content=json.dumps(
+                    {
+                        "scholarships": [
+                            {
+                                "name": p["title"],
+                                "provider": "DAAD",
+                                "country": "Germany",
+                                "funding_type": "Fully Funded",
+                                "eligible_for_pakistan": True,
+                                "eligibility": "Pakistani CS graduates.",
+                                "required_documents": ["CV"],
+                                "deadline": UNCONFIRMED_DEADLINE_TEXT,
+                                "deadline_iso": None,
+                                "official_url": p["url"],
+                            }
+                            for p in fake_pages[3:]
+                        ]
+                    }
+                ),
+                provider="groq",
+                model="openai/gpt-oss-20b",
+                fallback_used=False,
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            q_cache = Path(tmpdir) / "query_cache.json"
+            with (
+                patch("search_agent._gather_web_results", return_value=fake_hits),
+                patch("search_agent.fetch_pages_batch", return_value=fake_pages),
+                patch("search_agent.generate_completion", side_effect=batch_payloads) as mock_llm,
+            ):
+                first = find_scholarships(
+                    ScholarshipSearchQuery(degree_level="MS", field_of_study="Computer", target_country="Germany"),
+                    query_cache_path=q_cache,
+                    use_query_cache=True,
+                )
+            # 6 pages must run in at most 2 batch LLM calls (not 6 separate per-page calls).
+            self.assertEqual(mock_llm.call_count, 2)
+            self.assertEqual(len(first["scholarships"]), 6)
+
+            # Equivalent alias query ("CS") hits canonical query cache with 0 LLM or web calls.
+            with (
+                patch("search_agent._gather_web_results", side_effect=AssertionError("Should hit cache")),
+                patch("search_agent.generate_completion", side_effect=AssertionError("Should hit cache")),
+            ):
+                second = find_scholarships(
+                    ScholarshipSearchQuery(degree_level="MS", field_of_study="CS", target_country="Germany"),
+                    query_cache_path=q_cache,
+                    use_query_cache=True,
+                )
+            self.assertEqual(len(second["scholarships"]), 6)
+
+            # If query cache check is bypassed (e.g. expired TTL) and all LLM providers fail,
+            # return saved cached results with clear daily limit + Retry-After notice.
+            with (
+                patch("search_agent._gather_web_results", return_value=fake_hits),
+                patch("search_agent.fetch_pages_batch", return_value=fake_pages),
+                patch(
+                    "search_agent._load_valid_query_result_cache",
+                    side_effect=[None, second],
+                ),
+                patch(
+                    "search_agent.generate_completion",
+                    side_effect=AllLLMProvidersFailedError(
+                        "Daily AI limit reached, try again later (Retry after: 18m)",
+                        user_message="Daily AI limit reached, try again later (Retry after: 18m)",
+                        retry_after="18m",
+                    ),
+                ),
+            ):
+                limited = find_scholarships(
+                    ScholarshipSearchQuery(degree_level="MS", field_of_study="Computer Science", target_country="Germany"),
+                    query_cache_path=q_cache,
+                    use_query_cache=True,
+                )
+            self.assertEqual(len(limited["scholarships"]), 6)
+            self.assertIn(DAILY_LIMIT_USER_MSG, limited["search_warning"])
+            self.assertEqual(limited["retry_after"], "18m")
+            self.assertTrue(limited["ai_limit_reached"])
 
 
 if __name__ == "__main__":

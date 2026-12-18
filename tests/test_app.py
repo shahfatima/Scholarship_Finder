@@ -14,8 +14,18 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
-from config import BASE_DIR, get_groq_api_key, get_openrouter_api_key, get_serper_api_key
-from llm_client import LLMProviderError, generate_completion
+from config import (
+    BASE_DIR,
+    DEFAULT_GROQ_MODELS,
+    DEFAULT_OPENROUTER_MODELS,
+    get_groq_api_key,
+    get_groq_models,
+    get_openrouter_api_key,
+    get_openrouter_model,
+    get_openrouter_models,
+    get_serper_api_key,
+)
+from llm_client import AllLLMProvidersFailedError, DAILY_LIMIT_USER_MSG, LLMProviderError, generate_completion
 from pakistan_scholarships import PAKISTAN_PORTAL_URLS, get_pakistan_scholarships
 from scholarship_schema import (
     MISSING_INFO_TEXT,
@@ -61,22 +71,78 @@ class TestConfigAndEnv(unittest.TestCase):
 
 
 class TestLLMFallback(unittest.TestCase):
-    def test_groq_error_falls_back_to_openrouter(self) -> None:
-        calls: list[str] = []
+    def test_groq_fallback_chain_moves_to_next_model_on_429(self) -> None:
+        self.assertEqual(
+            DEFAULT_GROQ_MODELS,
+            ("openai/gpt-oss-20b", "openai/gpt-oss-120b", "llama-3.1-8b-instant"),
+        )
+        self.assertEqual(get_groq_models()[:3], list(DEFAULT_GROQ_MODELS))
+
+        attempted: list[tuple[str, str]] = []
 
         def fake_call(provider, messages, *, temperature, max_tokens, timeout):
-            calls.append(provider.name)
-            if provider.name == "groq":
-                raise LLMProviderError("groq HTTP 429: rate limit exceeded")
+            attempted.append((provider.name, provider.model))
+            if provider.model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}:
+                raise LLMProviderError(f"{provider.model} HTTP 429", status_code=429, retry_after="45s")
             return '{"scholarships": []}'
 
         with patch("llm_client._call_chat_completion", side_effect=fake_call):
             result = generate_completion([{"role": "user", "content": "hi"}])
 
-        self.assertEqual(calls, ["groq", "openrouter"])
-        self.assertEqual(result.provider, "openrouter")
+        self.assertEqual(
+            attempted,
+            [
+                ("groq", "openai/gpt-oss-20b"),
+                ("groq", "openai/gpt-oss-120b"),
+                ("groq", "llama-3.1-8b-instant"),
+            ],
+        )
+        self.assertEqual(result.provider, "groq")
+        self.assertEqual(result.model, "llama-3.1-8b-instant")
         self.assertTrue(result.fallback_used)
-        self.assertIn("429", result.fallback_reason or "")
+
+    def test_groq_error_falls_back_to_openrouter_specific_free_model_with_empty_retry(self) -> None:
+        self.assertNotEqual(get_openrouter_model(), "openrouter/free")
+        self.assertTrue(all(m.endswith(":free") for m in DEFAULT_OPENROUTER_MODELS))
+        self.assertTrue(all(m.endswith(":free") for m in get_openrouter_models()))
+
+        calls: list[tuple[str, str]] = []
+        or_empty_once = {"done": False}
+
+        def fake_call(provider, messages, *, temperature, max_tokens, timeout):
+            calls.append((provider.name, provider.model))
+            if provider.name == "groq":
+                raise LLMProviderError("groq HTTP 429: rate limit exceeded", status_code=429)
+            if not or_empty_once["done"]:
+                or_empty_once["done"] = True
+                raise LLMProviderError("openrouter returned empty content.", is_empty=True)
+            return '{"scholarships": []}'
+
+        with patch("llm_client._call_chat_completion", side_effect=fake_call):
+            result = generate_completion([{"role": "user", "content": "hi"}])
+
+        first_or = get_openrouter_models()[0]
+        self.assertEqual(calls[:3], [("groq", m) for m in get_groq_models()[:3]])
+        self.assertEqual(calls[-2:], [("openrouter", first_or), ("openrouter", first_or)])
+        self.assertEqual(result.provider, "openrouter")
+        self.assertEqual(result.model, first_or)
+        self.assertTrue(result.fallback_used)
+
+    def test_all_providers_fail_raises_clean_daily_limit_message_and_retry_after(self) -> None:
+        def all_fail(provider, messages, *, temperature, max_tokens, timeout):
+            if provider.name == "groq":
+                raise LLMProviderError("HTTP 429: daily limit", status_code=429, retry_after="12m")
+            raise LLMProviderError("HTTP 429: rate limited", status_code=429, retry_after="2m 30s")
+
+        with (
+            patch("llm_client._call_chat_completion", side_effect=all_fail),
+            self.assertRaises(AllLLMProvidersFailedError) as ctx,
+        ):
+            generate_completion([{"role": "user", "content": "hi"}])
+
+        self.assertIn(DAILY_LIMIT_USER_MSG, ctx.exception.user_message)
+        self.assertEqual(ctx.exception.retry_after, "2m 30s")
+        self.assertIn("Retry after: 2m 30s", str(ctx.exception))
 
 
 class TestDeadlineAndOutdatedRules(unittest.TestCase):
@@ -280,6 +346,63 @@ class TestPakistanPrograms(unittest.TestCase):
             self.assertEqual(p["eligibility"], MISSING_INFO_TEXT)
             self.assertEqual(p["required_documents"], [MISSING_INFO_TEXT])
             self.assertIsNone(p["last_verified"])
+
+    def test_pakistan_scholarships_24h_cached_even_with_partial_fetch_and_no_llm_on_reload(self) -> None:
+        ref = date(2026, 12, 18)
+        partial_pages = [
+            {
+                "url": url,
+                "title": f"Portal {idx}",
+                "h1": f"Portal {idx}",
+                "text": "Open to Pakistani applicants.",
+                "last_verified": ref.isoformat(),
+            }
+            for idx, url in enumerate(PAKISTAN_PORTAL_URLS[1:], start=2)
+        ]
+        extracted = [
+            normalize_scholarship(
+                {
+                    "name": name,
+                    "provider": "Official",
+                    "country": "UK",
+                    "funding_type": "Fully Funded",
+                    "eligibility": "Pakistani applicants.",
+                    "required_documents": [MISSING_INFO_TEXT],
+                    "deadline": UNCONFIRMED_DEADLINE_TEXT,
+                    "deadline_iso": None,
+                    "last_verified": ref.isoformat(),
+                    "official_url": url,
+                },
+                today=ref,
+            )
+            for name, url in zip(
+                (
+                    "Fulbright Scholarship (USEFP)",
+                    "Chevening Scholarship",
+                    "DAAD Scholarships",
+                    "Commonwealth Scholarships",
+                    "Erasmus Mundus Joint Masters",
+                ),
+                PAKISTAN_PORTAL_URLS[1:],
+            )
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_file = Path(tmpdir) / "pk_cache.json"
+            with (
+                patch("pakistan_scholarships.fetch_pages_batch", return_value=partial_pages),
+                patch("pakistan_scholarships._extract_cards_from_pages", side_effect=[extracted[:3], extracted[3:]]),
+            ):
+                programs = get_pakistan_scholarships(today=ref, cache_path=cache_file, use_cache=True)
+
+            self.assertEqual(len(programs), 6)
+
+            # Second call with use_cache=True must NOT call fetch or LLM at all even though HEC fell back.
+            with (
+                patch("pakistan_scholarships.fetch_pages_batch", side_effect=AssertionError("fetch should not run")),
+                patch("pakistan_scholarships._extract_cards_from_pages", side_effect=AssertionError("LLM should not run")),
+            ):
+                cached_programs = get_pakistan_scholarships(today=ref, cache_path=cache_file, use_cache=True)
+            self.assertEqual(len(cached_programs), 6)
 
     def test_pakistan_scholarships_falls_back_for_single_failed_portal_like_hec(self) -> None:
         ref = date(2026, 12, 18)

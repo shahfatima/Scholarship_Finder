@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from config import BASE_DIR
-from llm_client import generate_completion
+from llm_client import AllLLMProvidersFailedError, generate_completion
 from scholarship_schema import (
     MISSING_INFO_TEXT,
     UNCONFIRMED_DEADLINE_TEXT,
@@ -205,7 +205,7 @@ def get_pakistan_scholarships(
     cache_path: Path | None = None,
     use_cache: bool = True,
 ) -> list[dict[str, Any]]:
-    """Return all 6 flagship Pakistan scholarships using live official pages with curated fallback."""
+    """Return all 6 flagship Pakistan scholarships using 24h cache, live pages, and curated fallback."""
     ref_today = today or date.today()
     cache_file = cache_path or DEFAULT_PAKISTAN_CACHE_PATH
     cache_key = "pakistan_flagship_v5"
@@ -232,29 +232,48 @@ def get_pakistan_scholarships(
             logger.warning("Pakistan programme page could not be fetched; using curated fallback for %s", url)
 
     cards_by_url: dict[str, dict[str, Any]] = {}
+    llm_exhausted = False
     if fetched_pages:
-        for start in range(0, len(fetched_pages), 3):
-            batch = fetched_pages[start : start + 3]
+        batch_size = max(3, (len(fetched_pages) + 1) // 2)
+        for start in range(0, len(fetched_pages), batch_size):
+            batch = fetched_pages[start : start + batch_size]
             try:
                 for card in _extract_cards_from_pages(batch, today=ref_today):
                     norm = _normalize_lookup_url(card["official_url"])
                     if norm not in cards_by_url and not card.get("is_expired"):
                         cards_by_url[norm] = card
+            except AllLLMProvidersFailedError as exc:
+                logger.warning("LLM providers exhausted for Pakistan batch: %s", exc)
+                llm_exhausted = True
+                break
             except Exception as exc:
                 logger.warning("LLM extraction failed for Pakistan batch (%s): %s", [p["url"] for p in batch], exc)
 
-        # Retry any fetched official page omitted by the initial batch call.
-        missing_pages = [
-            p for p in fetched_pages if _normalize_lookup_url(p["url"]) not in cards_by_url
-        ]
-        if missing_pages:
-            try:
-                for card in _extract_cards_from_pages(missing_pages, today=ref_today):
-                    norm = _normalize_lookup_url(card["official_url"])
-                    if norm not in cards_by_url and not card.get("is_expired"):
-                        cards_by_url[norm] = card
-            except Exception as exc:
-                logger.warning("LLM retry failed for omitted Pakistan pages (%s): %s", [p["url"] for p in missing_pages], exc)
+        # Retry any fetched official page omitted by the initial batch calls in 1 single call.
+        if not llm_exhausted:
+            missing_pages = [
+                p for p in fetched_pages if _normalize_lookup_url(p["url"]) not in cards_by_url
+            ]
+            if missing_pages:
+                try:
+                    for card in _extract_cards_from_pages(missing_pages, today=ref_today):
+                        norm = _normalize_lookup_url(card["official_url"])
+                        if norm not in cards_by_url and not card.get("is_expired"):
+                            cards_by_url[norm] = card
+                except Exception as exc:
+                    logger.warning("LLM retry failed for omitted Pakistan pages (%s): %s", [p["url"] for p in missing_pages], exc)
+
+    # If LLM daily limit was hit while cache expired, prefer previously saved 6-card snapshot if available.
+    if llm_exhausted and not cards_by_url and use_cache:
+        stale_cached = _load_cached_entry(cache_key, cache_path=cache_file, max_age=None)
+        if (
+            isinstance(stale_cached, list)
+            and len(stale_cached) == len(PAKISTAN_PORTAL_URLS)
+            and all(isinstance(item, dict) and item.get("official_url") for item in stale_cached)
+        ):
+            return sort_scholarships_by_deadline(
+                [normalize_scholarship(item, today=ref_today) for item in stale_cached]
+            )
 
     # Guarantee all 6 flagship programmes are returned even if live fetch/LLM failed for one or all.
     all_cards: list[dict[str, Any]] = []
@@ -267,8 +286,8 @@ def get_pakistan_scholarships(
 
     sorted_cards = sort_scholarships_by_deadline(filter_active_scholarships(all_cards))
 
-    # Only cache when all 6 live pages succeeded (never lock in temporary fallback-only states for 24h).
-    if use_cache and len(cards_by_url) == len(PAKISTAN_FLAGSHIP_PROGRAMS):
+    # Cache 24h whenever all 6 programmes are returned (even if some pages failed live fetch).
+    if use_cache and len(sorted_cards) == len(PAKISTAN_FLAGSHIP_PROGRAMS) and not llm_exhausted:
         _save_cached_entry(cache_key, sorted_cards, cache_path=cache_file)
 
     return sorted_cards

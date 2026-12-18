@@ -22,7 +22,7 @@ from typing import Any, Callable
 from ddgs import DDGS
 
 from config import BASE_DIR, get_serper_api_key
-from llm_client import generate_completion
+from llm_client import AllLLMProvidersFailedError, generate_completion
 from scholarship_schema import (
     MISSING_INFO_TEXT,
     UNCONFIRMED_DEADLINE_TEXT,
@@ -38,9 +38,11 @@ SERPER_API_URL = "https://google.serper.dev/search"
 SERPER_SCRAPE_URL = "https://scrape.serper.dev"
 BING_RSS_URL = "https://www.bing.com/search?format=rss&q={query}"
 CACHE_TTL_SECONDS = 24 * 60 * 60
+STALE_CACHE_RETENTION_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_CACHE_PATH = BASE_DIR / ".cache" / "search_cache.json"
 DEFAULT_PAGE_CACHE_PATH = BASE_DIR / ".cache" / "page_cache.json"
 DEFAULT_EXTRACTION_CACHE_PATH = BASE_DIR / ".cache" / "extraction_cache.json"
+DEFAULT_QUERY_RESULT_CACHE_PATH = BASE_DIR / ".cache" / "query_result_cache.json"
 _CACHE_LOCK = threading.Lock()
 
 _COUNTRY_GL_MAP: dict[str, str] = {
@@ -478,8 +480,9 @@ def _load_cached_entry(
     *,
     cache_path: Path,
     now: float | None = None,
+    max_age: float | None = CACHE_TTL_SECONDS,
 ) -> Any | None:
-    """Return cached value if present and younger than 24 hours."""
+    """Return cached value if present and within max_age (or any saved age when max_age is None)."""
     with _CACHE_LOCK:
         if not cache_path.exists():
             return None
@@ -493,9 +496,10 @@ def _load_cached_entry(
         ts = entry.get("ts")
         if not isinstance(ts, (int, float)):
             return None
-        ref_now = time.time() if now is None else now
-        if (ref_now - ts) >= CACHE_TTL_SECONDS:
-            return None
+        if max_age is not None:
+            ref_now = time.time() if now is None else now
+            if (ref_now - ts) >= max_age:
+                return None
         return entry.get("value")
 
 
@@ -506,7 +510,7 @@ def _save_cached_entry(
     cache_path: Path,
     now: float | None = None,
 ) -> None:
-    """Persist value to disk cache with timestamp, pruning expired entries."""
+    """Persist value to disk cache with timestamp, retaining recent entries up to 7 days for limit fallback."""
     ref_now = time.time() if now is None else now
     with _CACHE_LOCK:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -522,7 +526,7 @@ def _save_cached_entry(
             for k, v in data.items()
             if isinstance(v, dict)
             and isinstance(v.get("ts"), (int, float))
-            and (ref_now - v["ts"]) < CACHE_TTL_SECONDS
+            and (ref_now - v["ts"]) < STALE_CACHE_RETENTION_SECONDS
         }
         pruned[cache_key] = {"ts": ref_now, "value": value}
         cache_path.write_text(json.dumps(pruned), encoding="utf-8")
@@ -1894,7 +1898,7 @@ def _build_extraction_messages(
         f"URL: {p['url']}\n"
         f"Page Title: {p['title']}\n"
         f"Page H1: {p['h1']}\n"
-        f"Page Text:\n{_extract_relevant_page_excerpt(p['text'], max_chars=2300)}"
+        f"Page Text:\n{_extract_relevant_page_excerpt(p['text'], max_chars=1900)}"
         for idx, p in enumerate(fetched_pages, start=1)
     )
 
@@ -1957,12 +1961,53 @@ def _emit_progress(
         callback(stage, message)
 
 
+def _make_query_result_cache_key(
+    params: ScholarshipSearchQuery,
+    *,
+    allow_any_field: bool = False,
+) -> str:
+    """Build deterministic cache key from canonical (degree, field, country, university)."""
+    payload = {
+        "v": 1,
+        "degree": (params.degree_level or "").strip().upper(),
+        "field": canonicalize_field_of_study(params.field_of_study).lower(),
+        "country": canonicalize_country(params.target_country).lower(),
+        "university": (params.university or "").strip().lower(),
+        "any_field": bool(allow_any_field),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _load_valid_query_result_cache(
+    cache_key: str,
+    *,
+    cache_path: Path,
+    max_age: float | None = CACHE_TTL_SECONDS,
+) -> dict[str, Any] | None:
+    """Load a cached search result payload only when it holds >= 1 non-expired card."""
+    cached = _load_cached_entry(cache_key, cache_path=cache_path, max_age=max_age)
+    if (
+        isinstance(cached, dict)
+        and isinstance(cached.get("scholarships"), list)
+        and len(cached["scholarships"]) >= 1
+    ):
+        active_cached = filter_active_scholarships(cached["scholarships"])
+        if active_cached:
+            return {
+                **cached,
+                "scholarships": sort_scholarships_by_deadline(active_cached),
+            }
+    return None
+
+
 def _run_single_search(
     params: ScholarshipSearchQuery,
     *,
     allow_any_field: bool = False,
     force_fallback: bool = False,
     progress_callback: Callable[[str, str], None] | None = None,
+    query_cache_path: Path | None = None,
+    use_query_cache: bool | None = None,
 ) -> dict[str, Any]:
     """Search official URLs, fetch full pages, extract strictly grounded cards, and sort."""
     params = replace(
@@ -1970,6 +2015,30 @@ def _run_single_search(
         field_of_study=canonicalize_field_of_study(params.field_of_study),
         target_country=canonicalize_country(params.target_country),
     )
+    is_real_llm = getattr(generate_completion, "__module__", "") == "llm_client"
+    should_use_query_cache = (
+        (is_real_llm and not force_fallback) if use_query_cache is None else bool(use_query_cache)
+    )
+    active_query_cache_path = query_cache_path or DEFAULT_QUERY_RESULT_CACHE_PATH
+    query_cache_key = _make_query_result_cache_key(params, allow_any_field=allow_any_field)
+
+    if should_use_query_cache:
+        cached_query = _load_valid_query_result_cache(
+            query_cache_key,
+            cache_path=active_query_cache_path,
+            max_age=CACHE_TTL_SECONDS,
+        )
+        if cached_query is not None:
+            _emit_progress(
+                progress_callback,
+                "searching",
+                f"Loaded cached verified results for {params.degree_level} ({params.field_of_study})...",
+            )
+            return {
+                **cached_query,
+                "cache_hits": int(cached_query.get("cache_hits", 0)) + 1,
+            }
+
     search_meta: dict[str, Any] = {}
     url_trace: dict[str, dict[str, Any]] = {}
     _emit_progress(
@@ -2136,20 +2205,58 @@ def _run_single_search(
     )
     pages_by_url = {_normalize_lookup_url(p["url"]): p for p in candidate_pages}
 
+    # Minimize LLM calls: send all fetched candidate pages in 1 batch (<= 4 pages) or at most 2 batches (5-8 pages).
     raw_items: list[dict[str, Any]] = []
     last_llm_result = None
-    batch_size = 3
-    for start in range(0, len(candidate_pages), batch_size):
-        page_batch = candidate_pages[start : start + batch_size]
-        messages = _build_extraction_messages(params, page_batch)
-        last_llm_result = generate_completion(
-            messages,
-            temperature=0.0,
-            max_tokens=1600,
-            json_mode=True,
-            force_fallback=force_fallback,
+    batch_size = max(4, (len(candidate_pages) + 1) // 2)
+    try:
+        for start in range(0, len(candidate_pages), batch_size):
+            page_batch = candidate_pages[start : start + batch_size]
+            messages = _build_extraction_messages(params, page_batch)
+            last_llm_result = generate_completion(
+                messages,
+                temperature=0.0,
+                max_tokens=1600,
+                json_mode=True,
+                force_fallback=force_fallback,
+            )
+            raw_items.extend(_extract_json_payload(last_llm_result.content))
+    except AllLLMProvidersFailedError as exc:
+        # When all AI providers fail / reach daily limits, surface any saved query/extraction cache cleanly.
+        fallback_cached = _load_valid_query_result_cache(
+            query_cache_key,
+            cache_path=active_query_cache_path,
+            max_age=None,
         )
-        raw_items.extend(_extract_json_payload(last_llm_result.content))
+        if fallback_cached is None and extraction_cache_key:
+            stale_ext = _load_cached_entry(
+                extraction_cache_key,
+                cache_path=DEFAULT_EXTRACTION_CACHE_PATH,
+                max_age=None,
+            )
+            if isinstance(stale_ext, dict) and stale_ext.get("scholarships"):
+                active_ext = filter_active_scholarships(stale_ext["scholarships"])
+                if active_ext:
+                    fallback_cached = {
+                        "scholarships": sort_scholarships_by_deadline(active_ext),
+                        "provider": stale_ext.get("provider", "groq"),
+                        "model": stale_ext.get("model", "cached"),
+                        "fallback_used": bool(stale_ext.get("fallback_used", False)),
+                        "fallback_reason": stale_ext.get("fallback_reason"),
+                        "search_sources_count": len(fetched_pages),
+                        "search_provider": search_meta.get("search_provider", "serper"),
+                        "serper_credits_used": search_meta.get("serper_credits_used", 0),
+                        "cache_hits": search_meta.get("cache_hits", 0) + search_meta.get("page_cache_hits", 0) + 1,
+                        "url_trace": stale_ext.get("url_trace", list(url_trace.values())),
+                    }
+        if fallback_cached is not None:
+            return {
+                **fallback_cached,
+                "search_warning": f"{exc.user_message}. Showing previously cached verified results.",
+                "retry_after": exc.retry_after,
+                "ai_limit_reached": True,
+            }
+        raise
 
     assert last_llm_result is not None
     llm_result = last_llm_result
@@ -2255,7 +2362,7 @@ def _run_single_search(
             cache_path=DEFAULT_EXTRACTION_CACHE_PATH,
         )
 
-    return {
+    response_payload = {
         "scholarships": sorted_items,
         "provider": llm_result.provider,
         "model": llm_result.model,
@@ -2270,12 +2377,23 @@ def _run_single_search(
         "url_trace": trace_list,
     }
 
+    if should_use_query_cache and len(sorted_items) >= 1:
+        _save_cached_entry(
+            query_cache_key,
+            response_payload,
+            cache_path=active_query_cache_path,
+        )
+
+    return response_payload
+
 
 def find_scholarships(
     params: ScholarshipSearchQuery,
     *,
     force_fallback: bool = False,
     progress_callback: Callable[[str, str], None] | None = None,
+    query_cache_path: Path | None = None,
+    use_query_cache: bool | None = None,
 ) -> dict[str, Any]:
     """Search for matching scholarships with 3-tier zero-result broadening and official portal lookup."""
     canonical_field = canonicalize_field_of_study(params.field_of_study)
@@ -2286,11 +2404,16 @@ def find_scholarships(
         target_country=canonical_country,
     )
     official_program = get_official_country_program(search_params.target_country)
-    result = _run_single_search(
-        search_params,
-        force_fallback=force_fallback,
-        progress_callback=progress_callback,
-    )
+    run_kwargs: dict[str, Any] = {
+        "force_fallback": force_fallback,
+        "progress_callback": progress_callback,
+    }
+    if query_cache_path is not None:
+        run_kwargs["query_cache_path"] = query_cache_path
+    if use_query_cache is not None:
+        run_kwargs["use_query_cache"] = use_query_cache
+
+    result = _run_single_search(search_params, **run_kwargs)
     broadened_steps: list[str] = []
     search_warning = result.get("search_warning", "")
     serper_quota_exceeded = bool(result.get("serper_quota_exceeded"))
@@ -2332,8 +2455,7 @@ def find_scholarships(
             result = _run_single_search(
                 retry_query,
                 allow_any_field=any_field,
-                force_fallback=force_fallback,
-                progress_callback=progress_callback,
+                **run_kwargs,
             )
             total_credits += int(result.get("serper_credits_used", 0))
             total_cache_hits += int(result.get("cache_hits", 0))
